@@ -36,6 +36,8 @@ description = "SIMD UTF-8 / UTF-16 validation and String.prototype.toWellFormed,
 keywords = ["utf8", "utf16", "simd", "unicode", "validation"]
 categories = ["encoding", "text-processing", "no-std"]
 readme = "README.md"
+# Ship the library only: benchmarks (with vendored C++), fuzzing and CI stay in the repo.
+include = ["/src", "/tests", "/README.md", "/LICENSE"]
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -51,6 +53,10 @@ portable-simd = []
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = false
+rustdoc-args = ["--cfg", "docsrs"]
 
 [profile.release]
 lto = "fat"
