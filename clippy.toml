@@ -1,0 +1,5 @@
+# Keep `unsafe` honest: every block needs a `// SAFETY:` comment (enforced by the
+# `undocumented_unsafe_blocks` lint in Cargo.toml), including in tests.
+accept-comment-above-statement = true
+accept-comment-above-attributes = true
+doc-valid-idents = ["AArch64", "WebAssembly", "..", "SIMD128"]
