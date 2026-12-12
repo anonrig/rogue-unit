@@ -89,7 +89,7 @@ pub mod __private {
         crate::arch::neon::utf16_fix::<true>
     );
 
-    /// The AVX2 backend. Only call its functions if [`has_avx2`] is `true`.
+    /// The AVX2 backend. Only call its functions on CPUs with AVX2; [`available`] checks.
     #[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
     pub const AVX2: Backend = backend!(
         "avx2",
