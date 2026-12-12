@@ -394,8 +394,8 @@ cannot be inlined.
   - **AArch64:** SVE isn't used (Apple Silicon doesn't have it anyway).
 - **Performance is tuned and measured on Apple Silicon only.** Every number in this README
   is from an M4 Pro.
-  - The AVX2 backend is *correct*: the whole test suite runs on it in CI, and locally under
-    Rosetta 2.
+  - The AVX2 backend is *correct*: the whole test suite runs on it in CI on real x86-64
+    Linux hardware, and locally under Rosetta 2.
   - But it has not been benchmarked or tuned on real x86 hardware. Rosetta timings say
     nothing about native AVX2 performance, so none are reported.
   - The ideas carry over directly (the AVX2 version processes 32 bytes or 16 code units
@@ -432,8 +432,8 @@ cannot be inlined.
   Short non-ASCII UTF-8 is copied into a zero-padded 64-byte block for the SIMD check,
   which is a fixed cost of a few nanoseconds.
 - **No C++ in the library.** C++ kernels behind FFI turned out to be unnecessary (see
-  "Why Rust intrinsics and not C++?"), so the library is pure Rust. The macOS-only C++
-  build exists only in `bench/`, for the simdutf comparison.
+  "Why Rust intrinsics and not C++?"), so the library is pure Rust. The only C++ is the
+  simdutf competitor in `bench/`, which builds with Clang or GCC on macOS and Linux.
 - **Conformance tests are ported, not run in place.** The WPT and test262 cases were
   transcribed into Rust tests. They don't run under the WPT or test262 harnesses. The
   inputs and expected outputs are the same, but the WPT tests' stream and BOM options
@@ -452,6 +452,27 @@ python3 scripts/bench_report.py              # Markdown tables from target/crite
 cd fuzz && cargo +nightly fuzz run utf8      # or utf16
 ```
 
+### Supported platforms
+
+| platform | backend | tested in CI |
+|---|---|---|
+| macOS on Apple Silicon | NEON | tests, clippy, nightly, benchmark build |
+| Linux on AArch64 | NEON | tests, clippy, benchmark build |
+| Linux on x86-64 with AVX2 | AVX2, detected at run time or enabled at compile time | tests, clippy, nightly, benchmark build, fuzzing |
+| x86-64 without AVX2, other little-endian targets | scalar (or `core::simd` on nightly) | tests, `no_std` clippy |
+| big-endian targets | scalar | tests on PowerPC under QEMU |
+
+The library has no OS-specific code: it needs only `core` and `alloc`, plus `std` for
+run-time CPU detection on x86-64. Windows and other operating systems use the same
+backends but are not tested in CI.
+
+To test the Linux builds from a Mac, run the same commands in a container (Docker or
+OrbStack; `--platform linux/amd64` for x86-64), with a separate target directory:
+
+```sh
+docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=target/linux rust cargo test --workspace
+```
+
 On an Apple Silicon Mac, the AVX2 backend can be tested under Rosetta 2, which runs
 AVX2 code but does not advertise it, so enable it at compile time:
 
@@ -460,7 +481,7 @@ RUSTFLAGS="-C target-feature=+avx2" cargo test --target x86_64-apple-darwin
 ```
 
 CI (`.github/workflows/ci.yml`) runs rustfmt; clippy with `-D warnings` on macOS
-AArch64, Linux x86-64 and `no_std`; tests on macOS AArch64, Linux AArch64, Linux x86-64
+AArch64, Linux AArch64, Linux x86-64 and `no_std`; tests on macOS AArch64, Linux AArch64, Linux x86-64
 (run-time detection and `target-cpu=haswell`); the portable backend on nightly; the
 scalar path on big-endian PowerPC under QEMU; MSRV (1.89); docs; and both fuzz targets.
 

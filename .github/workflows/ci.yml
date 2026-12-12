@@ -23,7 +23,16 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -38,10 +47,20 @@ jobs:
       matrix:
         include:
           - { name: macOS aarch64 (NEON), os: macos-latest, flags: "" }
+          - { name: Linux aarch64 (NEON), os: ubuntu-24.04-arm, flags: "" }
           - { name: Linux x86-64 (AVX2 runtime detection), os: ubuntu-latest, flags: "" }
           - { name: Linux x86-64 no_std (scalar), os: ubuntu-latest, flags: "--no-default-features" }
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -66,7 +85,16 @@ jobs:
     env:
       RUSTFLAGS: -D warnings ${{ matrix.rustflags }}
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
@@ -82,7 +110,16 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy
@@ -94,7 +131,16 @@ jobs:
     name: big-endian (scalar, under QEMU)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cross
       - run: cross test --target powerpc64-unknown-linux-gnu -p rogue-unit
@@ -103,7 +149,16 @@ jobs:
     name: docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo doc --no-deps -p rogue-unit
 
@@ -111,7 +166,16 @@ jobs:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@1.89
       - run: cargo check -p rogue-unit
       - run: cargo check -p rogue-unit --no-default-features
@@ -124,14 +188,23 @@ jobs:
       matrix:
         target: [utf8, utf16]
     steps:
-      - uses: actions/checkout@v4
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@nightly
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
       - run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=120 -max_len=4096
         working-directory: fuzz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: failure()
         with:
           name: fuzz-artifacts-${{ matrix.target }}
