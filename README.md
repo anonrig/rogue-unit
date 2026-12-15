@@ -358,13 +358,13 @@ other targets), testing `(lane & 0x00F8) == 0x00D8` directly on non-native byte 
 | Backend | Target | Selected |
 |---|---|---|
 | NEON | AArch64, little- and big-endian (AWS Graviton, Ampere, Nvidia Grace, Apple Silicon, Linux/Windows on ARM) | at compile time (NEON is baseline) |
-| AVX-512 | x86-64 with AVX-512F + AVX-512BW (plus automatic AVX-512 VBMI acceleration on Ice Lake / Sapphire Rapids / Granite Rapids and AMD EPYC Zen 4 / Zen 5) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
+| AVX-512 | x86-64 with AVX-512F + AVX-512BW (plus automatic AVX-512 VBMI `vpermb` UTF-8 and 64-lane `vpermt2b` UTF-16 on Ice Lake / Sapphire Rapids / Granite Rapids and AMD EPYC Zen 4 / Zen 5) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | AVX2 | x86 / x86-64 (`x86-64-v3`: Intel Haswell+, AMD EPYC Zen 1–3) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SSE4.1 | x86 / x86-64 (`x86-64-v2`: older Xeons, Intel Atoms, AVX-masked VMs) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SSSE3 | x86 / x86-64 (post-2006 CPUs with `pshufb`/`palignr` lacking SSE4.1) | at compile time with `-C target-feature=+ssse3`, else at run time (`std` feature); full 5-tier UTF-8 + 128-bit UTF-16 |
 | SSE2 | x86 / x86-64 baseline (every x86-64 CPU, even in `no_std` without `-C target-cpu=…`) | fallback when AVX-512/AVX2/SSE4.1/SSSE3 aren't available; full SIMD UTF-16 + ASCII-accelerated UTF-8 |
 | RVV 1.0 | RISC-V 64-bit (`riscv64`: SiFive, SpacemiT K1, T-Head C910/C920, RVA23) | vector-length-agnostic (128/256/512-bit) via stable inline `asm!`; compile-time `+v` or Linux `AT_HWCAP` run-time detection |
-| LSX | LoongArch64 (`loongarch64`: Loongson 3A5000/3A6000/3C5000) | opt-in `loongarch-simd` feature (Rust 1.101+); compile-time `+lsx` or Linux `AT_HWCAP` run-time detection; 16-lane UTF-16 (`vpickod.b`) |
+| LASX / LSX | LoongArch64 (`loongarch64`: Loongson 3A5000/3A6000/3C5000) | opt-in `loongarch-simd` feature (Rust 1.101+); 256-bit LASX (`xvpickod.b`, 32-lane UTF-16) and 128-bit LSX (`vpickod.b`, 16-lane UTF-16 + zero-swap UTF-16LE/BE bytes), compile-time or Linux `AT_HWCAP` |
 | SIMD128 | WebAssembly (`wasm32`, plus nightly `wasm64` via `wasm64-simd`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` (16-lane high-byte UTF-16 packing via `i8x16.shuffle`, plus optional `+relaxed-simd` for `i8x16_relaxed_swizzle` / `i16x8_relaxed_laneselect`) |
 | `core::simd` | any target (`powerpc64`/`powerpc64le`, `s390x`, etc.), nightly only | `portable-simd` feature, on targets without the above |
 | scalar | everything else | fallback; UTF-16 uses endian-independent SWAR (4 units per `u64`) |
@@ -411,6 +411,9 @@ cannot be inlined.
   "preceded by a high surrogate" condition from the UTF-16 mask, is caught immediately.
 - **Benchmarks check themselves**: `bench/` has a test that every competitor agrees on
   every benchmark input, so no implementation is "fast" by being wrong.
+- **Miri (`cargo +nightly miri test -Zmiri-tree-borrows`)**: CI formally checks `unsafe`
+  pointer arithmetic, unaligned `utf16::bytes` access, `portable-simd`, and streaming
+  validators under Tree Borrows on both little-endian `x86-64` and big-endian `powerpc64`.
 - Every `unsafe` block has a `// SAFETY:` comment (enforced by clippy).
 
 ## Limitations
@@ -445,14 +448,13 @@ cannot be inlined.
     See [the backend comparison](#backends-compared) for what that costs.
 - **Non-AArch64 big-endian targets use the scalar/SWAR code on stable** (or `portable-simd`
   on nightly). Big-endian AArch64 (`aarch64_be`) uses NEON. CI runs the full test suite on
-  big-endian PowerPC under QEMU.
-- **No streaming UTF-8 validation.** Each call validates one complete slice. A sequence
-  split across two buffers (`TextDecoder`'s `stream: true`) needs the caller to carry the
-  incomplete tail over. `Utf8Error::error_len() == None` tells you exactly when that
-  happens.
+  big-endian PowerPC under QEMU (plus Miri Tree Borrows).
 - **No transcoding.** UTF-8 ↔ UTF-16 conversion is out of scope. Allocating APIs
-  (`utf8::to_well_formed`, `utf16::to_well_formed{,_le_bytes,_be_bytes}`) are gated behind
-  the `alloc` feature and only allocate for invalid input.
+  (`utf8::to_well_formed`, `utf8::to_well_formed_into`, `utf8::validate_owned`,
+  `utf16::to_well_formed{,_le_bytes,_be_bytes}`) are gated behind the `alloc` feature and
+  only allocate for invalid input (or append directly into a reused buffer). Streaming
+  validators (`utf8::StreamValidator`, `utf16::StreamValidator`,
+  `utf16::BytesStreamValidator`) and `utf8::chunks` work with zero allocation in `no_std`.
 - **Very short inputs:** UTF-16 strings shorter than 8 code units use the scalar SWAR code.
   Short non-ASCII UTF-8 (under one SIMD vector) uses branchless stack padding (or a single
   masked load on AVX-512) rather than a heap or `memcpy` call.

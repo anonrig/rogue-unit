@@ -19,6 +19,9 @@ use alloc::{borrow::Cow, vec::Vec};
 
 mod bytes;
 pub(crate) mod scalar;
+mod stream;
+
+pub use stream::{BytesStreamValidator, StreamValidator};
 #[cfg_attr(
     not(any(
         all(target_arch = "aarch64", target_feature = "neon"),
@@ -39,7 +42,11 @@ pub(crate) mod scalar;
         all(
             target_arch = "loongarch64",
             feature = "loongarch-simd",
-            any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+            any(
+                target_feature = "lsx",
+                target_feature = "lasx",
+                all(target_os = "linux", feature = "std")
+            )
         ),
         all(
             any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),

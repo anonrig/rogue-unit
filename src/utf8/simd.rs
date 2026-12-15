@@ -1583,24 +1583,26 @@ unsafe fn copy_span(sp: *const u8, dst: *mut u8, n: usize) {
     }
 }
 
-/// Streaming SIMD lossy UTF-8 decoder: given `first_block` (an offset before the first
-/// error such that every sequence ending before `first_block` is valid), pinpoints the
-/// first error with SIMD and builds the replacement string in a fused single-read pass.
+/// Streaming SIMD lossy UTF-8 decoder appending into `out`: given `first_block` (an offset
+/// before the first error such that every sequence ending before `first_block` is valid),
+/// pinpoints the first error with SIMD and appends the well-formed UTF-8 bytes to `out` in
+/// a fused single-read pass.
 ///
 /// # Safety
 /// The CPU must support the backend `V`.
 #[cfg(feature = "alloc")]
 #[inline(always)]
-pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
+pub(crate) unsafe fn to_well_formed_streaming_into<V: Utf8Vector>(
     bytes: &[u8],
     first_block: usize,
-) -> alloc::string::String {
+    out: &mut alloc::vec::Vec<u8>,
+) {
     let len = bytes.len();
     let ptr = bytes.as_ptr();
 
     // Reserve +3.125% (+32B min) so sparse and moderate error densities (down to 1 error
     // every 64B) never reallocate when replacing 1-byte errors with 3-byte U+FFFD.
-    let mut out = alloc::vec::Vec::with_capacity(len + (len >> 5).max(32) + 3);
+    out.reserve(len + (len >> 5).max(32) + 3);
 
     // SAFETY: the caller guarantees the CPU supports the backend; every pointer read is
     // bounded against `len`, and `out` is always reserved before writing past `out_len`.
@@ -1609,12 +1611,12 @@ pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
 
         let first_err = pinpoint_error(&tables, bytes, first_block.min(len), 0);
         let Err((first_at, first_len)) = first_err else {
-            push_valid_and_replacement(&mut out, bytes, false);
-            return alloc::string::String::from_utf8_unchecked(out);
+            push_valid_and_replacement(out, bytes, false);
+            return;
         };
-        push_valid_and_replacement(&mut out, &bytes[..first_at], true);
+        push_valid_and_replacement(out, &bytes[..first_at], true);
         let Some(first_invalid) = first_len else {
-            return alloc::string::String::from_utf8_unchecked(out);
+            return;
         };
         let mut pos = first_at + first_invalid;
         let mut dense = first_at < 256;
@@ -1626,7 +1628,7 @@ pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
         while pos < len {
             let remaining = len - pos;
             if out_cap - out_len < remaining + 3 {
-                reserve_cold(&mut out, out_len, remaining + (remaining >> 4) + 16);
+                reserve_cold(out, out_len, remaining + (remaining >> 4) + 16);
                 out_cap = out.capacity();
                 out_ptr = out.as_mut_ptr();
             }
@@ -1677,7 +1679,7 @@ pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
                         out_len = out_span_start + (len - span_start);
                     }
                     out.set_len(out_len);
-                    return alloc::string::String::from_utf8_unchecked(out);
+                    return;
                 }
                 Err((err_at, err_len)) => {
                     if err_at >= copied_end {
@@ -1705,8 +1707,6 @@ pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
         }
 
         out.set_len(out_len);
-        // SAFETY: every pushed span was validated as UTF-8 and every replacement is U+FFFD.
-        alloc::string::String::from_utf8_unchecked(out)
     }
 }
 

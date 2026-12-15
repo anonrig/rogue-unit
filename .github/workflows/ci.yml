@@ -359,7 +359,7 @@ jobs:
           cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance
 
   loongarch64-lsx:
-    name: LoongArch64 LSX (QEMU, nightly / Rust 1.101+)
+    name: LoongArch64 LSX & LASX (QEMU, nightly / Rust 1.101+)
     runs-on: ubuntu-latest
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
@@ -379,11 +379,12 @@ jobs:
           components: clippy
           targets: loongarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy loongarch64 LSX
+      - name: Clippy loongarch64 LSX & LASX
         run: |
           cargo clippy --target loongarch64-unknown-linux-gnu -p rogue-unit --all-targets --features loongarch-simd
           RUSTFLAGS="-D warnings -C target-feature=+lsx" cargo clippy --target loongarch64-unknown-linux-gnu -p rogue-unit --all-targets --no-default-features --features loongarch-simd
-      - name: Test LoongArch64 LSX under QEMU
+          RUSTFLAGS="-D warnings -C target-feature=+lasx" cargo clippy --target loongarch64-unknown-linux-gnu -p rogue-unit --all-targets --no-default-features --features loongarch-simd
+      - name: Test LoongArch64 LSX & LASX under QEMU
         env:
           CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER: loongarch64-linux-gnu-gcc
           CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-loongarch64 -L /usr/loongarch64-linux-gnu
@@ -393,6 +394,40 @@ jobs:
             utf8_random_differential utf16_random_differential utf16_interesting_sequences large_inputs
           RUSTFLAGS="-D warnings -C target-feature=+lsx" \
           cargo test --target loongarch64-unknown-linux-gnu -p rogue-unit --no-default-features --features alloc,loongarch-simd --lib --test conformance
+          RUSTFLAGS="-D warnings -C target-feature=+lasx" \
+          cargo test --target loongarch64-unknown-linux-gnu -p rogue-unit --no-default-features --features alloc,loongarch-simd --lib --test conformance
+
+  miri:
+    name: Miri (Tree Borrows, x86-64 + big-endian powerpc64)
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Miri Tree Borrows (little-endian x86-64 SSE2 + portable-simd)
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: |
+          cargo miri test --target x86_64-unknown-linux-gnu -p rogue-unit --features portable-simd --lib
+          cargo miri test --target x86_64-unknown-linux-gnu -p rogue-unit --features portable-simd --test conformance -- \
+            utf16_bytes_odd_and_unaligned utf8_stream_validator_arbitrary_splits utf16_stream_validator_arbitrary_splits wpt_textdecoder_fatal_heart
+      - name: Miri Tree Borrows (big-endian powerpc64 + portable-simd)
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: |
+          cargo miri test --target powerpc64-unknown-linux-gnu -p rogue-unit --features portable-simd --test conformance -- \
+            utf16_bytes_odd_and_unaligned utf8_stream_validator_arbitrary_splits utf16_stream_validator_arbitrary_splits wpt_textdecoder_fatal_heart
 
   windows:
     name: Windows x86-64 (MSVC)

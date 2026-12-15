@@ -36,7 +36,17 @@ pub(crate) mod avx512;
 #[cfg(all(
     target_arch = "loongarch64",
     feature = "loongarch-simd",
-    any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+    any(target_feature = "lasx", all(target_os = "linux", feature = "std"))
+))]
+pub(crate) mod lasx;
+#[cfg(all(
+    target_arch = "loongarch64",
+    feature = "loongarch-simd",
+    any(
+        target_feature = "lsx",
+        target_feature = "lasx",
+        all(target_os = "linux", feature = "std")
+    )
 ))]
 pub(crate) mod loongarch;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -100,6 +110,8 @@ pub enum Backend {
     Sse2,
     /// RISC-V 64-bit Vector Extension 1.0 (RVV, vector-length agnostic).
     Rvv,
+    /// `loongarch64` LASX (256-bit SIMD).
+    Lasx,
     /// `loongarch64` LSX (128-bit SIMD).
     Lsx,
     /// WebAssembly SIMD128 (`wasm32` / `wasm64`, with optional `relaxed-simd`).
@@ -184,7 +196,19 @@ pub fn backend() -> Backend {
         #[cfg(all(
             target_arch = "loongarch64",
             feature = "loongarch-simd",
-            any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+            any(target_feature = "lasx", all(target_os = "linux", feature = "std"))
+        ))]
+        if lasx::has_lasx() {
+            return Backend::Lasx;
+        }
+        #[cfg(all(
+            target_arch = "loongarch64",
+            feature = "loongarch-simd",
+            any(
+                target_feature = "lsx",
+                target_feature = "lasx",
+                all(target_os = "linux", feature = "std")
+            )
         ))]
         if loongarch::has_lsx() {
             return Backend::Lsx;
@@ -371,7 +395,19 @@ macro_rules! call_best {
             #[cfg(all(
                 target_arch = "loongarch64",
                 feature = "loongarch-simd",
-                any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+                any(target_feature = "lasx", all(target_os = "linux", feature = "std"))
+            ))]
+            if lasx::has_lasx() {
+                return lasx::$name $(::<$($c),*>)? ($($arg),*);
+            }
+            #[cfg(all(
+                target_arch = "loongarch64",
+                feature = "loongarch-simd",
+                any(
+                    target_feature = "lsx",
+                    target_feature = "lasx",
+                    all(target_os = "linux", feature = "std")
+                )
             ))]
             if loongarch::has_lsx() {
                 return loongarch::$name $(::<$($c),*>)? ($($arg),*);
@@ -405,19 +441,34 @@ pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> utf8::Utf8Error {
     }
 }
 
-/// See [`utf8::simd::to_well_formed_streaming`].
+/// See [`utf8::simd::to_well_formed_streaming_into`].
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {
+pub(crate) fn utf8_to_well_formed_into(
+    bytes: &[u8],
+    first_block: usize,
+    out: &mut alloc::vec::Vec<u8>,
+) {
     // SAFETY: each backend is only called where the CPU supports it.
     #[allow(unused_unsafe)]
     unsafe {
         call_best!(
-            utf8_to_well_formed_slow(bytes, first_block),
-            scalar = utf8::scalar_to_well_formed_slow
-        )
+            utf8_to_well_formed_into(bytes, first_block, out),
+            scalar = utf8::scalar_to_well_formed_into
+        );
     }
+}
+
+/// See [`utf8::simd::to_well_formed_streaming_into`].
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {
+    let mut out = alloc::vec::Vec::new();
+    utf8_to_well_formed_into(bytes, first_block, &mut out);
+    // SAFETY: every byte appended by `utf8_to_well_formed_into` is valid UTF-8.
+    unsafe { alloc::string::String::from_utf8_unchecked(out) }
 }
 
 /// See [`utf16::simd::find_lone`].
@@ -464,6 +515,7 @@ mod tests {
             Backend::Ssse3 => "ssse3",
             Backend::Sse2 => "sse2",
             Backend::Rvv => "rvv",
+            Backend::Lasx => "lasx",
             Backend::Lsx => "lsx",
             Backend::WasmSimd128 => "wasm-simd128",
             Backend::Portable => "portable",

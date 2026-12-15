@@ -23,7 +23,7 @@ use arch::{
 use arch::{i8x16_relaxed_swizzle, i16x8_relaxed_laneselect};
 
 #[cfg(feature = "alloc")]
-use crate::utf8::simd::to_well_formed_streaming;
+use crate::utf8::simd::to_well_formed_streaming_into;
 use crate::{
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
@@ -498,13 +498,17 @@ pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf8Error 
     unsafe { locate_error_simd::<U8x16>(bytes, block) }
 }
 
-/// See [`to_well_formed_streaming`].
+/// See [`to_well_formed_streaming_into`].
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {
+pub(crate) fn utf8_to_well_formed_into(
+    bytes: &[u8],
+    first_block: usize,
+    out: &mut alloc::vec::Vec<u8>,
+) {
     // SAFETY: see the top of the file.
-    unsafe { to_well_formed_streaming::<U8x16>(bytes, first_block) }
+    unsafe { to_well_formed_streaming_into::<U8x16>(bytes, first_block, out) }
 }
 
 /// See [`find_lone_generic`].

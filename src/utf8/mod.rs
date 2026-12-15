@@ -30,7 +30,11 @@ use core::{fmt, str};
         all(
             target_arch = "loongarch64",
             feature = "loongarch-simd",
-            any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+            any(
+                target_feature = "lsx",
+                target_feature = "lasx",
+                all(target_os = "linux", feature = "std")
+            )
         ),
         all(
             any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
@@ -41,6 +45,11 @@ use core::{fmt, str};
     allow(dead_code, reason = "no full SIMD UTF-8 backend in this build")
 )]
 pub(crate) mod simd;
+mod stream;
+
+#[cfg(feature = "alloc")]
+pub use stream::FromUtf8Error;
+pub use stream::{StreamValidator, Utf8Chunk, Utf8Chunks};
 
 /// Why a byte slice is not UTF-8. Has the same meaning as [`core::str::Utf8Error`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +227,100 @@ const fn is_continuation(byte: u8) -> bool {
     byte & 0xC0 == 0x80
 }
 
+/// Validate `bytes` as UTF-8, returning it as a `&mut str` without copying.
+///
+/// SIMD drop-in for [`core::str::from_utf8_mut`].
+///
+/// # Errors
+/// Returns [`Utf8Error`] pinpointing the first invalid byte sequence.
+///
+/// ```
+/// let mut buf = *b"hello";
+/// let s: &mut str = rogue_unit::utf8::validate_mut(&mut buf).unwrap();
+/// s.make_ascii_uppercase();
+/// assert_eq!(&buf, b"HELLO");
+/// ```
+#[inline]
+pub fn validate_mut(bytes: &mut [u8]) -> Result<&mut str, Utf8Error> {
+    validate(bytes)?;
+    // SAFETY: `validate` just confirmed `bytes` is valid UTF-8.
+    Ok(unsafe { str::from_utf8_unchecked_mut(bytes) })
+}
+
+/// Validate an owned `Vec<u8>` as UTF-8, returning a `String` without copying.
+///
+/// SIMD drop-in for `String::from_utf8`. On error, the original `Vec<u8>` can be recovered
+/// via [`FromUtf8Error::into_bytes`].
+///
+/// Requires the `alloc` feature (enabled by default).
+///
+/// # Errors
+/// Returns [`FromUtf8Error`] holding the original `Vec<u8>` and exact [`Utf8Error`].
+///
+/// ```
+/// let s = rogue_unit::utf8::validate_owned(b"hello \xF0\x9F\x8C\x8D".to_vec()).unwrap();
+/// assert_eq!(s, "hello 🌍");
+/// let err = rogue_unit::utf8::validate_owned(b"ab\xFF".to_vec()).unwrap_err();
+/// assert_eq!(err.utf8_error().valid_up_to(), 2);
+/// assert_eq!(err.into_bytes(), b"ab\xFF");
+/// ```
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn validate_owned(bytes: alloc::vec::Vec<u8>) -> Result<String, FromUtf8Error> {
+    match validate(&bytes) {
+        // SAFETY: `validate` just confirmed `bytes` is valid UTF-8.
+        Ok(_) => Ok(unsafe { String::from_utf8_unchecked(bytes) }),
+        Err(err) => Err(FromUtf8Error::new(bytes, err)),
+    }
+}
+
+/// Iterate over valid `&str` and maximal invalid `&[u8]` chunks of `bytes` at SIMD speed
+/// with zero heap allocation.
+///
+/// Drop-in SIMD equivalent of [`core::str::Utf8Chunks`]; works in zero-allocator `no_std`
+/// builds (`--no-default-features`).
+///
+/// ```
+/// let chunks: Vec<_> = rogue_unit::utf8::chunks(b"a\xFFb\xF0\x9F")
+///     .map(|c| (c.valid(), c.invalid()))
+///     .collect();
+/// assert_eq!(chunks, [("a", &b"\xFF"[..]), ("b", &b"\xF0\x9F"[..])]);
+/// ```
+#[must_use]
+#[inline]
+pub const fn chunks(bytes: &[u8]) -> Utf8Chunks<'_> {
+    Utf8Chunks::new(bytes)
+}
+
+/// Append `bytes` decoded as well-formed UTF-8 (WHATWG lossy replacement) directly into an
+/// existing `String` buffer, avoiding temporary allocations when reusing `out`.
+///
+/// Requires the `alloc` feature (enabled by default).
+///
+/// ```
+/// let mut out = String::from("prefix:");
+/// rogue_unit::utf8::to_well_formed_into(b"ab\xF0\x9F\x41", &mut out);
+/// assert_eq!(out, "prefix:ab\u{FFFD}A");
+/// ```
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn to_well_formed_into(bytes: &[u8], out: &mut String) {
+    if bytes.len() < SHORT && is_ascii_short(bytes) {
+        // SAFETY: ASCII is valid UTF-8.
+        out.push_str(unsafe { str::from_utf8_unchecked(bytes) });
+        return;
+    }
+    match crate::arch::utf8_find_error_block(bytes) {
+        // SAFETY: the bytes were just validated.
+        None => out.push_str(unsafe { str::from_utf8_unchecked(bytes) }),
+        Some(block) => {
+            // SAFETY: `utf8_to_well_formed_into` only appends valid UTF-8 bytes and U+FFFD.
+            let vec = unsafe { out.as_mut_vec() };
+            crate::arch::utf8_to_well_formed_into(bytes, block, vec);
+        }
+    }
+}
+
 /// Decode `bytes` as UTF-8, replacing each invalid sequence with U+FFFD REPLACEMENT CHARACTER.
 ///
 /// Valid input is returned as `Cow::Borrowed`, without copying. Invalid sequences are
@@ -247,12 +350,16 @@ pub fn to_well_formed(bytes: &[u8]) -> Cow<'_, str> {
     }
 }
 
-/// Scalar fallback for [`to_well_formed`] on targets without a SIMD backend.
+/// Scalar fallback for [`to_well_formed_into`] on targets without a SIMD backend.
 #[cfg(feature = "alloc")]
 #[allow(dead_code)]
 #[cold]
-pub(crate) fn scalar_to_well_formed_slow(bytes: &[u8], first_block: usize) -> String {
-    let mut out = alloc::vec::Vec::with_capacity(bytes.len() + (bytes.len() >> 4).max(16) + 3);
+pub(crate) fn scalar_to_well_formed_into(
+    bytes: &[u8],
+    first_block: usize,
+    out: &mut alloc::vec::Vec<u8>,
+) {
+    out.reserve(bytes.len() + (bytes.len() >> 4).max(16) + 3);
     let mut start = first_block.min(bytes.len());
     if start > 0 {
         let mut k = start - 1;
@@ -262,24 +369,22 @@ pub(crate) fn scalar_to_well_formed_slow(bytes: &[u8], first_block: usize) -> St
         start = k;
     }
     let Err((first_at, first_len)) = simd::scan_scalar_until_error(bytes, start) else {
-        simd::push_valid_and_replacement(&mut out, bytes, false);
-        // SAFETY: `scan_scalar_until_error` confirmed the input is valid UTF-8.
-        return unsafe { String::from_utf8_unchecked(out) };
+        simd::push_valid_and_replacement(out, bytes, false);
+        return;
     };
-    simd::push_valid_and_replacement(&mut out, &bytes[..first_at], true);
+    simd::push_valid_and_replacement(out, &bytes[..first_at], true);
     let Some(first_invalid) = first_len else {
-        // SAFETY: `bytes[..first_at]` is valid UTF-8 and U+FFFD is valid UTF-8.
-        return unsafe { String::from_utf8_unchecked(out) };
+        return;
     };
     let mut pos = first_at + first_invalid;
     while pos < bytes.len() {
         match simd::scan_scalar_until_error(bytes, pos) {
             Ok(()) => {
-                simd::push_valid_and_replacement(&mut out, &bytes[pos..], false);
+                simd::push_valid_and_replacement(out, &bytes[pos..], false);
                 break;
             }
             Err((err_at, err_len)) => {
-                simd::push_valid_and_replacement(&mut out, &bytes[pos..err_at], true);
+                simd::push_valid_and_replacement(out, &bytes[pos..err_at], true);
                 let Some(invalid) = err_len else {
                     break;
                 };
@@ -287,6 +392,15 @@ pub(crate) fn scalar_to_well_formed_slow(bytes: &[u8], first_block: usize) -> St
             }
         }
     }
+}
+
+/// Scalar fallback for [`to_well_formed`] on targets without a SIMD backend.
+#[cfg(feature = "alloc")]
+#[allow(dead_code)]
+#[cold]
+pub(crate) fn scalar_to_well_formed_slow(bytes: &[u8], first_block: usize) -> String {
+    let mut out = alloc::vec::Vec::new();
+    scalar_to_well_formed_into(bytes, first_block, &mut out);
     // SAFETY: every pushed span was validated as UTF-8 and every replacement is U+FFFD.
     unsafe { String::from_utf8_unchecked(out) }
 }

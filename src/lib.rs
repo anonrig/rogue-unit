@@ -206,12 +206,33 @@ pub mod __private {
         crate::arch::rvv::utf16_fix::<true>
     );
 
+    /// The `loongarch64` LASX (256-bit SIMD) backend. Only call on CPUs with LASX;
+    /// `available` checks.
+    #[cfg(all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(target_feature = "lasx", all(target_os = "linux", feature = "std"))
+    ))]
+    pub const LASX: Backend = backend!(
+        "lasx",
+        // SAFETY: only used when `has_lasx()`; see `available`.
+        |b| unsafe { crate::arch::lasx::utf8_find_error_block(b) },
+        // SAFETY: as above.
+        |s| unsafe { crate::arch::lasx::utf16_find_lone(s) },
+        crate::arch::lasx::utf16_fix::<false>,
+        crate::arch::lasx::utf16_fix::<true>
+    );
+
     /// The `loongarch64` LSX (128-bit SIMD) backend. Only call on CPUs with LSX; `available`
     /// checks.
     #[cfg(all(
         target_arch = "loongarch64",
         feature = "loongarch-simd",
-        any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     ))]
     pub const LSX: Backend = backend!(
         "lsx",
@@ -314,7 +335,19 @@ pub mod __private {
         #[cfg(all(
             target_arch = "loongarch64",
             feature = "loongarch-simd",
-            any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+            any(target_feature = "lasx", all(target_os = "linux", feature = "std"))
+        ))]
+        if crate::arch::lasx::has_lasx() {
+            backends.push(&LASX);
+        }
+        #[cfg(all(
+            target_arch = "loongarch64",
+            feature = "loongarch-simd",
+            any(
+                target_feature = "lsx",
+                target_feature = "lasx",
+                all(target_os = "linux", feature = "std")
+            )
         ))]
         if crate::arch::loongarch::has_lsx() {
             backends.push(&LSX);
