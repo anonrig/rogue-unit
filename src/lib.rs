@@ -98,7 +98,7 @@ pub mod __private {
     );
 
     /// The AVX-512 backend. Only call its functions on CPUs with AVX-512F + AVX-512BW;
-    /// [`available`] checks.
+    /// `available` checks.
     #[cfg(all(
         target_arch = "x86_64",
         any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
@@ -113,7 +113,7 @@ pub mod __private {
         crate::arch::avx512::utf16_fix::<true>
     );
 
-    /// The AVX2 backend. Only call its functions on CPUs with AVX2; [`available`] checks.
+    /// The AVX2 backend. Only call its functions on CPUs with AVX2; `available` checks.
     #[cfg(all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(
@@ -132,7 +132,7 @@ pub mod __private {
         crate::arch::avx2::utf16_fix::<true>
     );
 
-    /// The SSE4.1 backend. Only call its functions on CPUs with SSE4.1; [`available`] checks.
+    /// The SSE4.1 backend. Only call its functions on CPUs with SSE4.1; `available` checks.
     #[cfg(all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(
@@ -152,7 +152,7 @@ pub mod __private {
         crate::arch::sse41::utf16_fix::<true>
     );
 
-    /// The SSE2 backend. Only call its functions on CPUs with SSE2; [`available`] checks.
+    /// The SSE2 backend. Only call its functions on CPUs with SSE2; `available` checks.
     #[cfg(all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
