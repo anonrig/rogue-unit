@@ -136,11 +136,11 @@ dependencies = [
 
 [[package]]
 name = "rogue-unit"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "rogue-unit-component"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dlmalloc",
  "rogue-unit",
