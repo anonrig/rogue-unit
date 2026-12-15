@@ -8,9 +8,11 @@
 //! - [`utf16::to_well_formed`]: `String.prototype.toWellFormed`, borrowing well-formed input;
 //!   also [in place](utf16::to_well_formed_in_place) and [into a buffer](utf16::to_well_formed_into).
 //!
-//! Every function uses SIMD: NEON on AArch64 (including all Apple Silicon Macs), AVX2 on
-//! x86-64 (detected at run time with the default `std` feature), and the nightly
-//! `core::simd` API elsewhere with the `portable-simd` feature. There is a scalar fallback.
+//! Every function uses SIMD: NEON on AArch64 (AWS Graviton, Ampere, Nvidia Grace, Apple
+//! Silicon), AVX-512 / AVX2 / SSE4.1 on x86 and x86-64 (detected at run time with the
+//! default `std` feature, or chosen at compile time), WebAssembly SIMD128 on `wasm32`, and
+//! the nightly `core::simd` API elsewhere (`powerpc64`, `s390x`, `loongarch64`, `riscv64`,
+//! etc.) with the `portable-simd` feature. There is an endian-independent scalar fallback.
 //!
 //! The crate is `no_std` (it needs `alloc`).
 
@@ -89,8 +91,31 @@ pub mod __private {
         crate::arch::neon::utf16_fix::<true>
     );
 
+    /// The AVX-512 backend. Only call its functions on CPUs with AVX-512F + AVX-512BW;
+    /// [`available`] checks.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
+    ))]
+    pub const AVX512: Backend = backend!(
+        "avx512",
+        // SAFETY: only used when `has_avx512()`; see `available`.
+        |b| unsafe { crate::arch::avx512::utf8_find_error_block(b) },
+        // SAFETY: as above.
+        |s| unsafe { crate::arch::avx512::utf16_find_lone(s) },
+        crate::arch::avx512::utf16_fix::<false>,
+        crate::arch::avx512::utf16_fix::<true>
+    );
+
     /// The AVX2 backend. Only call its functions on CPUs with AVX2; [`available`] checks.
-    #[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        any(
+            target_feature = "avx2",
+            all(target_feature = "avx512f", target_feature = "avx512bw"),
+            feature = "std"
+        )
+    ))]
     pub const AVX2: Backend = backend!(
         "avx2",
         // SAFETY: only used when `has_avx2()`; see `available`.
@@ -99,6 +124,36 @@ pub mod __private {
         |s| unsafe { crate::arch::avx2::utf16_find_lone(s) },
         crate::arch::avx2::utf16_fix::<false>,
         crate::arch::avx2::utf16_fix::<true>
+    );
+
+    /// The SSE4.1 backend. Only call its functions on CPUs with SSE4.1; [`available`] checks.
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        any(
+            target_feature = "sse4.1",
+            target_feature = "avx2",
+            all(target_feature = "avx512f", target_feature = "avx512bw"),
+            feature = "std"
+        )
+    ))]
+    pub const SSE41: Backend = backend!(
+        "sse4.1",
+        // SAFETY: only used when `has_sse41()`; see `available`.
+        |b| unsafe { crate::arch::sse41::utf8_find_error_block(b) },
+        // SAFETY: as above.
+        |s| unsafe { crate::arch::sse41::utf16_find_lone(s) },
+        crate::arch::sse41::utf16_fix::<false>,
+        crate::arch::sse41::utf16_fix::<true>
+    );
+
+    /// The WebAssembly SIMD128 backend.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    pub const WASM_SIMD128: Backend = backend!(
+        "wasm-simd128",
+        crate::arch::wasm::utf8_find_error_block,
+        crate::arch::wasm::utf16_find_lone,
+        crate::arch::wasm::utf16_fix::<false>,
+        crate::arch::wasm::utf16_fix::<true>
     );
 
     /// The `core::simd` backend.
@@ -118,10 +173,38 @@ pub mod __private {
         let mut backends = alloc::vec![&SCALAR];
         #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
         backends.push(&NEON);
-        #[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
+        ))]
+        if crate::arch::has_avx512() {
+            backends.push(&AVX512);
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(
+                target_feature = "avx2",
+                all(target_feature = "avx512f", target_feature = "avx512bw"),
+                feature = "std"
+            )
+        ))]
         if crate::arch::has_avx2() {
             backends.push(&AVX2);
         }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(
+                target_feature = "sse4.1",
+                target_feature = "avx2",
+                all(target_feature = "avx512f", target_feature = "avx512bw"),
+                feature = "std"
+            )
+        ))]
+        if crate::arch::has_sse41() {
+            backends.push(&SSE41);
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        backends.push(&WASM_SIMD128);
         #[cfg(feature = "portable-simd")]
         backends.push(&PORTABLE);
         backends

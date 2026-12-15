@@ -18,12 +18,12 @@ fn embed<T: Copy>(fill: &[T], pre: usize, case: &[T], post: usize) -> Vec<T> {
 }
 
 /// Run `check` on `case` at offsets that put it across every vector and block boundary
-/// of every backend (vectors of 8, 16 and 32 units, blocks of 32 to 128).
+/// of every backend (vectors of 8, 16, 32 and 64 units, blocks of 32 to 256).
 fn at_every_offset<T: Copy>(fillers: &[&[T]], case: &[T], check: impl Fn(&[T])) {
     check(case);
     for fill in fillers {
-        for pre in 0..=140 {
-            for post in [0, 1, 2, 3, 70] {
+        for pre in (0..=140).chain(250..=262) {
+            for post in [0, 1, 2, 3, 70, 260] {
                 check(&embed(fill, pre, case, post));
             }
         }
