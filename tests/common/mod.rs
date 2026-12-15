@@ -70,7 +70,10 @@ pub fn backends() -> Vec<&'static Backend> {
         },
     };
     let mut all = vec![&PUBLIC];
+    #[cfg(feature = "alloc")]
     all.extend(__private::available());
+    #[cfg(not(feature = "alloc"))]
+    all.push(&__private::SCALAR);
     all
 }
 
@@ -94,6 +97,7 @@ pub fn check_utf8(bytes: &[u8]) {
         }
         _ => panic!("validate({bytes:02X?}) = {actual:?}, std says {expected:?}"),
     }
+    #[cfg(feature = "alloc")]
     assert_eq!(
         rogue_unit::utf8::to_well_formed(bytes),
         String::from_utf8_lossy(bytes),
@@ -101,7 +105,8 @@ pub fn check_utf8(bytes: &[u8]) {
     );
 }
 
-/// Check every UTF-16 function of every backend against the spec transcription on `s`.
+/// Check every UTF-16 function of every backend against the spec transcription on `s`,
+/// including UTF-16LE and UTF-16BE byte-slice APIs (both aligned and 1-byte misaligned).
 pub fn check_utf16(s: &[u16]) {
     let expected_lone = spec_first_lone(s);
     let expected = spec_to_well_formed(s);
@@ -120,10 +125,80 @@ pub fn check_utf16(s: &[u16]) {
         assert_eq!(in_place, expected, "{}: to_well_formed_in_place({s:04X?})", backend.name);
     }
     assert_eq!(rogue_unit::utf16::is_well_formed(s), expected_lone.is_none());
-    let cow = rogue_unit::utf16::to_well_formed(s);
-    assert_eq!(*cow, *expected, "to_well_formed({s:04X?})");
-    if expected_lone.is_none() {
-        assert!(matches!(cow, std::borrow::Cow::Borrowed(b) if b.as_ptr() == s.as_ptr()));
+    #[cfg(feature = "alloc")]
+    {
+        let cow = rogue_unit::utf16::to_well_formed(s);
+        assert_eq!(*cow, *expected, "to_well_formed({s:04X?})");
+        if expected_lone.is_none() {
+            assert!(matches!(cow, std::borrow::Cow::Borrowed(b) if b.as_ptr() == s.as_ptr()));
+        }
+    }
+
+    // Also test UTF-16LE and UTF-16BE byte-slice APIs at both even (aligned) and odd
+    // (1-byte misaligned) addresses.
+    let expected_byte_lone = expected_lone.map(|i| i * 2);
+    let mut le_buf = Vec::with_capacity(s.len() * 2 + 1);
+    le_buf.push(0xAA);
+    for &u in s {
+        le_buf.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut exp_le = Vec::with_capacity(expected.len() * 2);
+    for &u in &expected {
+        exp_le.extend_from_slice(&u.to_le_bytes());
+    }
+    let le_unaligned = &le_buf[1..];
+    assert_eq!(rogue_unit::utf16::is_well_formed_le_bytes(le_unaligned), expected_lone.is_none());
+    assert_eq!(rogue_unit::utf16::first_lone_surrogate_le_bytes(le_unaligned), expected_byte_lone);
+    let mut le_out = vec![0x55; le_unaligned.len()];
+    rogue_unit::utf16::to_well_formed_le_bytes_into(le_unaligned, &mut le_out);
+    assert_eq!(le_out, exp_le);
+    let mut le_ip = le_buf.clone();
+    assert_eq!(
+        rogue_unit::utf16::to_well_formed_le_bytes_in_place(&mut le_ip[1..]),
+        expected_lone.is_some()
+    );
+    assert_eq!(&le_ip[1..], exp_le.as_slice());
+    #[cfg(feature = "alloc")]
+    {
+        let le_cow = rogue_unit::utf16::to_well_formed_le_bytes(le_unaligned);
+        assert_eq!(*le_cow, *exp_le);
+        if expected_lone.is_none() {
+            assert!(
+                matches!(le_cow, std::borrow::Cow::Borrowed(b) if b.as_ptr() == le_unaligned.as_ptr())
+            );
+        }
+    }
+
+    let mut be_buf = Vec::with_capacity(s.len() * 2 + 1);
+    be_buf.push(0xBB);
+    for &u in s {
+        be_buf.extend_from_slice(&u.to_be_bytes());
+    }
+    let mut exp_be = Vec::with_capacity(expected.len() * 2);
+    for &u in &expected {
+        exp_be.extend_from_slice(&u.to_be_bytes());
+    }
+    let be_unaligned = &be_buf[1..];
+    assert_eq!(rogue_unit::utf16::is_well_formed_be_bytes(be_unaligned), expected_lone.is_none());
+    assert_eq!(rogue_unit::utf16::first_lone_surrogate_be_bytes(be_unaligned), expected_byte_lone);
+    let mut be_out = vec![0x66; be_unaligned.len()];
+    rogue_unit::utf16::to_well_formed_be_bytes_into(be_unaligned, &mut be_out);
+    assert_eq!(be_out, exp_be);
+    let mut be_ip = be_buf.clone();
+    assert_eq!(
+        rogue_unit::utf16::to_well_formed_be_bytes_in_place(&mut be_ip[1..]),
+        expected_lone.is_some()
+    );
+    assert_eq!(&be_ip[1..], exp_be.as_slice());
+    #[cfg(feature = "alloc")]
+    {
+        let be_cow = rogue_unit::utf16::to_well_formed_be_bytes(be_unaligned);
+        assert_eq!(*be_cow, *exp_be);
+        if expected_lone.is_none() {
+            assert!(
+                matches!(be_cow, std::borrow::Cow::Borrowed(b) if b.as_ptr() == be_unaligned.as_ptr())
+            );
+        }
     }
 }
 

@@ -13,10 +13,12 @@ use core::simd::{
     simd_swizzle, u8x16, u16x8,
 };
 
+#[cfg(feature = "alloc")]
+use crate::utf8::simd::to_well_formed_streaming;
 use crate::{
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, load_short_padded,
-        locate_error_simd, to_well_formed_streaming,
+        locate_error_simd,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -33,6 +35,7 @@ impl Utf8Vector for u8x16 {
         // SAFETY: see the top of the file.
         Self::from_array(unsafe { ptr.cast::<[u8; 16]>().read_unaligned() })
     }
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     unsafe fn store(self, ptr: *mut u8) {
         // SAFETY: see the top of the file.
@@ -291,6 +294,7 @@ pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf8Error 
 }
 
 /// See [`to_well_formed_streaming`].
+#[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
 pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {

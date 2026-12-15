@@ -49,6 +49,7 @@ pub(crate) trait Utf8Vector: Copy {
     ///
     /// # Safety
     /// `ptr` must be valid for writing `LANES` bytes, and the CPU must support the backend.
+    #[cfg(feature = "alloc")]
     unsafe fn store(self, ptr: *mut u8);
     /// Load the remaining `len - offset` bytes (`0 < len - offset < LANES`) from
     /// `ptr[offset..len]`, zero-padded to `LANES` bytes.
@@ -464,6 +465,7 @@ unsafe fn load4<V: Utf8Vector>(ptr: *const u8) -> [V; 4] {
 }
 
 /// Store four consecutive vectors to `ptr`.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 unsafe fn store4<V: Utf8Vector>(v: [V; 4], ptr: *mut u8) {
     let l = V::LANES;
@@ -1080,6 +1082,7 @@ pub(crate) unsafe fn find_error_non_ascii<V: Utf8Vector>(
 /// # Safety
 /// `sp` must be valid for reading `n` bytes, `dst` valid for writing `n` bytes, and
 /// non-overlapping.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 unsafe fn copy_inline(sp: *const u8, dst: *mut u8, n: usize) {
     // SAFETY: forwarded from the caller.
@@ -1117,6 +1120,7 @@ unsafe fn copy_inline(sp: *const u8, dst: *mut u8, n: usize) {
 ///
 /// For short spans (`<= 64` bytes), copies with inline overlapping integer loads/stores so
 /// LLVM does not emit an out-of-line `_memcpy` call that clobbers SIMD table registers.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 pub(crate) fn push_valid_and_replacement(
     out: &mut alloc::vec::Vec<u8>,
@@ -1231,6 +1235,7 @@ pub(crate) fn scan_scalar_until_error(
 }
 
 /// Cold reservation helper so calling `Vec::reserve` never spills SIMD registers in hot loops.
+#[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
 fn reserve_cold(out: &mut alloc::vec::Vec<u8>, cur_len: usize, additional: usize) {
@@ -1328,6 +1333,42 @@ unsafe fn pinpoint_error<V: Utf8Vector>(
     }
 }
 
+/// Copy consecutive pure-ASCII 4-block chunks starting at `(*p, *o)` without running
+/// Keiser–Lemire.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+unsafe fn copy_ascii_quad_blocks<V: Utf8Vector>(
+    ptr: *const u8,
+    len: usize,
+    p: &mut usize,
+    out_ptr: *mut u8,
+    o: &mut usize,
+) {
+    let block = 4 * V::LANES;
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        while *p + 4 * block <= len {
+            let b0 = load4::<V>(ptr.add(*p));
+            let b1 = load4::<V>(ptr.add(*p + block));
+            let b2 = load4::<V>(ptr.add(*p + 2 * block));
+            let b3 = load4::<V>(ptr.add(*p + 3 * block));
+            let or0 = b0[0].or(b0[1]).or(b0[2].or(b0[3]));
+            let or1 = b1[0].or(b1[1]).or(b1[2].or(b1[3]));
+            let or2 = b2[0].or(b2[1]).or(b2[2].or(b2[3]));
+            let or3 = b3[0].or(b3[1]).or(b3[2].or(b3[3]));
+            if !or0.or(or1).or(or2.or(or3)).is_ascii() {
+                break;
+            }
+            store4(b0, out_ptr.add(*o));
+            store4(b1, out_ptr.add(*o + block));
+            store4(b2, out_ptr.add(*o + 2 * block));
+            store4(b3, out_ptr.add(*o + 3 * block));
+            *p += 4 * block;
+            *o += 4 * block;
+        }
+    }
+}
+
 /// Validate and speculatively copy `ptr[pos..]` into `out_ptr[out_len..]` in a single
 /// pass (no second read of valid bytes), batching 4 blocks per horizontal error check so
 /// sparse errors run at full streaming validation speed.
@@ -1336,6 +1377,7 @@ unsafe fn pinpoint_error<V: Utf8Vector>(
 /// into the `< block` tail) and `*out_len` to match the already-copied prefix
 /// `ptr[span_start..*pos]`. Caller must guarantee `out_ptr` has capacity for at least
 /// `len - *pos` bytes starting at `*out_len`.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 unsafe fn copy_and_validate_sparse<V: Utf8Vector>(
     tables: &Tables<V>,
@@ -1355,6 +1397,9 @@ unsafe fn copy_and_validate_sparse<V: Utf8Vector>(
         let mut prev_b1 = init_b1;
         let mut p = *pos;
         let mut o = *out_len;
+
+        // Fast-copy consecutive pure-ASCII 4-block chunks when starting on a clean boundary.
+        copy_ascii_quad_blocks::<V>(ptr, len, &mut p, out_ptr, &mut o);
 
         // 4 blocks per horizontal check: speculatively write each block right after
         // loading it while registers are hot, then check `e0 | e1 | e2 | e3` once.
@@ -1457,6 +1502,7 @@ unsafe fn copy_and_validate_sparse<V: Utf8Vector>(
 ///
 /// Each vector is validated and stored in a single pass with zero wasted work past the
 /// failing vector (crucial when errors occur every ~64 bytes).
+#[cfg(feature = "alloc")]
 #[inline(always)]
 unsafe fn copy_and_validate_dense<V: Utf8Vector>(
     tables: &Tables<V>,
@@ -1501,6 +1547,7 @@ unsafe fn copy_and_validate_dense<V: Utf8Vector>(
 /// Avoids the backward continuation scan and the scalar decoder loop for the common
 /// single-byte corruption case, while falling back to `scan_scalar_until_error` for every
 /// multi-byte or boundary-straddling error so WHATWG maximal-subpart rules stay exact.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 unsafe fn try_fast_single_byte_error(
     ptr: *const u8,
@@ -1523,6 +1570,7 @@ unsafe fn try_fast_single_byte_error(
 
 /// Copy `n` bytes using `copy_inline` for short spans (`<= 64` bytes, avoiding `_memcpy`
 /// register clobbers) or `copy_nonoverlapping` for larger spans.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 unsafe fn copy_span(sp: *const u8, dst: *mut u8, n: usize) {
     // SAFETY: forwarded from the caller.
@@ -1541,6 +1589,7 @@ unsafe fn copy_span(sp: *const u8, dst: *mut u8, n: usize) {
 ///
 /// # Safety
 /// The CPU must support the backend `V`.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
     bytes: &[u8],

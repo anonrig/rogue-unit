@@ -26,12 +26,14 @@ use core::arch::x86_64::{
     _mm256_subs_epu16, _mm256_testz_si256, _mm256_xor_si256, _mm256_zextsi128_si256,
 };
 
+#[cfg(feature = "alloc")]
+use crate::utf8::simd::to_well_formed_streaming;
 use crate::{
     arch::sse41,
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
         load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
-        run_three_byte_inline, run_two_byte_inline, to_well_formed_streaming,
+        run_three_byte_inline, run_two_byte_inline,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -59,6 +61,7 @@ impl Utf8Vector for U8x32 {
         // SAFETY: see above.
         Self(unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) })
     }
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     unsafe fn store(self, ptr: *mut u8) {
         // SAFETY: see above.
@@ -364,7 +367,7 @@ unsafe fn avx2_run_general(
 /// A mask: each 16-bit lane all ones or all zeros.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct M16x16(__m256i);
+pub(crate) struct M16x16(pub(crate) __m256i);
 
 impl Utf16Mask for M16x16 {
     #[inline(always)]
@@ -555,6 +558,7 @@ pub(crate) unsafe fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf
 ///
 /// # Safety
 /// The CPU must support AVX2.
+#[cfg(feature = "alloc")]
 #[target_feature(enable = "avx2")]
 #[cold]
 #[inline(never)]

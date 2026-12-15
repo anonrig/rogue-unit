@@ -2,24 +2,30 @@
 //!
 //! - [`utf8::is_valid`] / [`utf8::validate`]: is this byte slice UTF-8? `validate` returns the
 //!   input as a `&str` (no copy), or exactly where the first error is.
-//! - [`utf8::to_well_formed`]: lossy decoding with WHATWG replacement semantics, borrowing
-//!   valid input instead of copying it.
-//! - [`utf16::is_well_formed`] / [`utf16::first_lone_surrogate`]: `String.prototype.isWellFormed`.
-//! - [`utf16::to_well_formed`]: `String.prototype.toWellFormed`, borrowing well-formed input;
-//!   also [in place](utf16::to_well_formed_in_place) and [into a buffer](utf16::to_well_formed_into).
+//! - `utf8::to_well_formed` (requires `alloc`): lossy decoding with WHATWG replacement
+//!   semantics, borrowing valid input instead of copying it.
+//! - [`utf16::is_well_formed`] / [`utf16::first_lone_surrogate`]: `String.prototype.isWellFormed`,
+//!   plus unaligned UTF-16LE/BE byte-slice variants ([`utf16::is_well_formed_le_bytes`],
+//!   [`utf16::is_well_formed_be_bytes`], etc.).
+//! - `utf16::to_well_formed` (requires `alloc`): `String.prototype.toWellFormed`, borrowing
+//!   well-formed input; also zero-allocation [in place](utf16::to_well_formed_in_place) and
+//!   [into a buffer](utf16::to_well_formed_into), plus UTF-16LE/BE byte variants.
 //!
-//! Every function uses SIMD: NEON on AArch64 (AWS Graviton, Ampere, Nvidia Grace, Apple
-//! Silicon), AVX-512 / AVX2 / SSE4.1 on x86 and x86-64 (detected at run time with the
-//! default `std` feature, or chosen at compile time), WebAssembly SIMD128 on `wasm32`, and
-//! the nightly `core::simd` API elsewhere (`powerpc64`, `s390x`, `loongarch64`, `riscv64`,
-//! etc.) with the `portable-simd` feature. There is an endian-independent scalar fallback.
+//! Every function uses SIMD: NEON on AArch64 (little- and big-endian: AWS Graviton, Ampere,
+//! Nvidia Grace, Apple Silicon), AVX-512 (+ VBMI) / AVX2 / SSE4.1 / baseline SSE2 on x86 and
+//! x86-64 (detected at run time with the default `std` feature, or chosen at compile time),
+//! WebAssembly SIMD128 (+ optional `relaxed-simd`) on `wasm32`, and the nightly `core::simd`
+//! API elsewhere (`powerpc64`, `s390x`, `loongarch64`, `riscv64`, etc.) with the
+//! `portable-simd` feature. There is an endian-independent scalar/SWAR fallback.
 //!
-//! The crate is `no_std` (it needs `alloc`).
+//! The crate is `no_std`; disable default features (without `alloc`) for a zero-allocator
+//! build exposing all validation, in-place, and buffer-target APIs.
 
 #![no_std]
 #![cfg_attr(feature = "portable-simd", feature(portable_simd))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
@@ -82,7 +88,7 @@ pub mod __private {
     );
 
     /// The NEON backend.
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     pub const NEON: Backend = backend!(
         "neon",
         crate::arch::neon::utf8_find_error_block,
@@ -146,6 +152,21 @@ pub mod __private {
         crate::arch::sse41::utf16_fix::<true>
     );
 
+    /// The SSE2 backend. Only call its functions on CPUs with SSE2; [`available`] checks.
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        any(target_feature = "sse2", feature = "std")
+    ))]
+    pub const SSE2: Backend = backend!(
+        "sse2",
+        // SAFETY: only used when `has_sse2()`; see `available`.
+        |b| unsafe { crate::arch::sse2::utf8_find_error_block(b) },
+        // SAFETY: as above.
+        |s| unsafe { crate::arch::sse2::utf16_find_lone(s) },
+        crate::arch::sse2::utf16_fix::<false>,
+        crate::arch::sse2::utf16_fix::<true>
+    );
+
     /// The WebAssembly SIMD128 backend.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     pub const WASM_SIMD128: Backend = backend!(
@@ -167,11 +188,12 @@ pub mod __private {
     );
 
     /// Every backend this CPU can run.
+    #[cfg(feature = "alloc")]
     #[must_use]
     pub fn available() -> alloc::vec::Vec<&'static Backend> {
         #[allow(unused_mut)]
         let mut backends = alloc::vec![&SCALAR];
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         backends.push(&NEON);
         #[cfg(all(
             target_arch = "x86_64",
@@ -202,6 +224,13 @@ pub mod __private {
         ))]
         if crate::arch::has_sse41() {
             backends.push(&SSE41);
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "sse2", feature = "std")
+        ))]
+        if crate::arch::has_sse2() {
+            backends.push(&SSE2);
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         backends.push(&WASM_SIMD128);

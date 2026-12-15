@@ -5,19 +5,25 @@
 //! runtime SIMD feature detection, so this backend is selected at compile time when
 //! `simd128` is enabled.
 
+#[cfg(not(target_feature = "relaxed-simd"))]
+use core::arch::wasm32::v128_bitselect;
 use core::arch::wasm32::{
     i8x16_add, i8x16_bitmask, i8x16_eq, i8x16_lt, i8x16_ne, i8x16_shuffle, i8x16_splat, i8x16_sub,
     i8x16_swizzle, i16x8_bitmask, i16x8_eq, i16x8_sub, u8x16_ge, u8x16_lt, u8x16_max, u8x16_min,
     u8x16_shr, u8x16_splat, u8x16_sub_sat, u16x8_extract_lane, u16x8_lt, u16x8_min,
-    u16x8_replace_lane, u16x8_splat, v128, v128_and, v128_andnot, v128_any_true, v128_bitselect,
-    v128_load, v128_or, v128_store, v128_xor,
+    u16x8_replace_lane, u16x8_splat, v128, v128_and, v128_andnot, v128_any_true, v128_load,
+    v128_or, v128_store, v128_xor,
 };
+#[cfg(target_feature = "relaxed-simd")]
+use core::arch::wasm32::{i8x16_relaxed_swizzle, i16x8_relaxed_laneselect};
 
+#[cfg(feature = "alloc")]
+use crate::utf8::simd::to_well_formed_streaming;
 use crate::{
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
         load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
-        run_three_byte_inline, run_two_byte_inline, to_well_formed_streaming,
+        run_three_byte_inline, run_two_byte_inline,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -52,6 +58,7 @@ impl Utf8Vector for U8x16 {
         // SAFETY: see the top of the file.
         Self(unsafe { v128_load(ptr.cast::<v128>()) })
     }
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     unsafe fn store(self, ptr: *mut u8) {
         // SAFETY: see the top of the file.
@@ -111,7 +118,16 @@ impl Utf8Vector for U8x16 {
     }
     #[inline(always)]
     unsafe fn lookup(self, table: Self) -> Self {
-        Self(i8x16_swizzle(table.0, self.0))
+        // Every caller passes indices `< 16`, so `i8x16.relaxed_swizzle` avoids x86 host
+        // bounds-clamping instructions while staying identical for in-range indices.
+        #[cfg(target_feature = "relaxed-simd")]
+        {
+            Self(i8x16_relaxed_swizzle(table.0, self.0))
+        }
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        {
+            Self(i8x16_swizzle(table.0, self.0))
+        }
     }
     #[inline(always)]
     unsafe fn prev<const N: usize>(self, prev: Self) -> Self {
@@ -307,7 +323,7 @@ unsafe fn wasm_run_general(
 /// A mask: each 16-bit lane all ones or all zeros.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct M16x8(v128);
+pub(crate) struct M16x8(pub(crate) v128);
 
 impl Utf16Mask for M16x8 {
     #[inline(always)]
@@ -424,7 +440,14 @@ impl Utf16Vector for U16x8 {
     }
     #[inline(always)]
     unsafe fn replace(self, mask: M16x8) -> Self {
-        Self(v128_bitselect(u16x8_splat(0xFFFD), self.0, mask.0))
+        #[cfg(target_feature = "relaxed-simd")]
+        {
+            Self(i16x8_relaxed_laneselect(u16x8_splat(0xFFFD), self.0, mask.0))
+        }
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        {
+            Self(v128_bitselect(u16x8_splat(0xFFFD), self.0, mask.0))
+        }
     }
 }
 
@@ -444,6 +467,7 @@ pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf8Error 
 }
 
 /// See [`to_well_formed_streaming`].
+#[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
 pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {

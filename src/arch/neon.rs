@@ -2,6 +2,12 @@
 //!
 //! NEON is part of the AArch64 baseline, so this backend needs no runtime detection.
 
+#[cfg(feature = "alloc")]
+use core::arch::aarch64::vst1q_u8;
+#[cfg(target_endian = "big")]
+use core::arch::aarch64::vuzp1q_u8;
+#[cfg(target_endian = "little")]
+use core::arch::aarch64::vuzp2q_u8;
 use core::arch::aarch64::{
     uint8x16_t, uint16x8_t, vaddq_u8, vandq_u8, vandq_u16, vbicq_u8, vbicq_u16, vbslq_u16,
     vceqq_u8, vceqq_u16, vcgeq_u8, vcltq_s8, vcltzq_s8, vdupq_n_s8, vdupq_n_u8, vdupq_n_u16,
@@ -10,15 +16,17 @@ use core::arch::aarch64::{
     vminvq_u16, vmovn_u16, vorrq_u8, vorrq_u16, vpaddq_u8, vpmaxq_u32, vqsubq_u8, vqtbl1q_u8,
     vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_u8_u16, vreinterpretq_u16_u8,
     vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
-    vsetq_lane_u8, vsetq_lane_u16, vshrn_n_u16, vshrq_n_u8, vst1q_u8, vst1q_u16, vsubq_u8,
-    vsubq_u16, vtstq_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
+    vsetq_lane_u8, vsetq_lane_u16, vshrn_n_u16, vshrq_n_u8, vst1q_u16, vsubq_u8, vsubq_u16,
+    vtstq_u8, vzip1q_u8, vzip2q_u8,
 };
 
+#[cfg(feature = "alloc")]
+use crate::utf8::simd::to_well_formed_streaming;
 use crate::{
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
         load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
-        run_three_byte_inline, run_two_byte_inline, to_well_formed_streaming,
+        run_three_byte_inline, run_two_byte_inline,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -43,6 +51,7 @@ impl Utf8Vector for uint8x16_t {
         // SAFETY: see the top of the file.
         unsafe { vld1q_u8(ptr) }
     }
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     unsafe fn store(self, ptr: *mut u8) {
         // SAFETY: see the top of the file.
@@ -218,7 +227,16 @@ impl Utf8Vector for uint8x16_t {
         // SAFETY: see the top of the file.
         let bits = unsafe {
             let nz = vtstq_u8(self, self);
-            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz))))
+            let raw =
+                vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz))));
+            #[cfg(target_endian = "little")]
+            {
+                raw
+            }
+            #[cfg(target_endian = "big")]
+            {
+                raw.swap_bytes()
+            }
         };
         (bits.trailing_zeros() / 4) as usize
     }
@@ -410,7 +428,17 @@ impl Utf16Mask for uint8x16_t {
         // Narrow each byte to 4 bits: lane `k` becomes bits `4k..4k + 4` of a `u64`.
         // SAFETY: see the top of the file.
         let bits = unsafe {
-            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(self))))
+            let raw = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(self),
+            )));
+            #[cfg(target_endian = "little")]
+            {
+                raw
+            }
+            #[cfg(target_endian = "big")]
+            {
+                raw.swap_bytes()
+            }
         };
         (bits.trailing_zeros() / 4) as usize
     }
@@ -427,17 +455,32 @@ impl Utf16Mask for uint8x16_t {
             let s1 = vpaddq_u8(vandq_u8(m[2], bm), vandq_u8(m[3], bm));
             let s = vpaddq_u8(s0, s1);
             let s = vpaddq_u8(s, s);
-            Some(vgetq_lane_u64::<0>(vreinterpretq_u64_u8(s)))
+            let raw = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(s));
+            #[cfg(target_endian = "little")]
+            {
+                Some(raw)
+            }
+            #[cfg(target_endian = "big")]
+            {
+                Some(raw.swap_bytes())
+            }
         }
     }
 }
 
 impl U16x16 {
-    /// The 16 high bytes of the 16 little-endian code units, packed with one `uzp2.16b`.
+    /// The 16 high bytes of the 16 native-endian code units, packed with one `uzp2`/`uzp1`.
     #[inline(always)]
     unsafe fn high_bytes(self) -> uint8x16_t {
         // SAFETY: see the top of the file.
-        unsafe { vuzp2q_u8(vreinterpretq_u8_u16(self.lo), vreinterpretq_u8_u16(self.hi)) }
+        #[cfg(target_endian = "little")]
+        unsafe {
+            vuzp2q_u8(vreinterpretq_u8_u16(self.lo), vreinterpretq_u8_u16(self.hi))
+        }
+        #[cfg(target_endian = "big")]
+        unsafe {
+            vuzp1q_u8(vreinterpretq_u8_u16(self.lo), vreinterpretq_u8_u16(self.hi))
+        }
     }
 }
 
@@ -583,7 +626,17 @@ impl Utf16Mask for uint16x8_t {
     unsafe fn first_set(self) -> usize {
         // Narrow each 16-bit lane to 8 bits: lane `k` becomes byte `k` of a `u64`.
         // SAFETY: see the top of the file.
-        let bits = unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(vmovn_u16(self))) };
+        let bits = unsafe {
+            let raw = vget_lane_u64::<0>(vreinterpret_u64_u8(vmovn_u16(self)));
+            #[cfg(target_endian = "little")]
+            {
+                raw
+            }
+            #[cfg(target_endian = "big")]
+            {
+                raw.swap_bytes()
+            }
+        };
         (bits.trailing_zeros() / 8) as usize
     }
 }
@@ -668,6 +721,7 @@ pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf8Error 
 }
 
 /// See [`to_well_formed_streaming`].
+#[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
 pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {

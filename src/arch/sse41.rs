@@ -21,11 +21,13 @@ use core::arch::x86_64::{
     _mm_sub_epi8, _mm_sub_epi16, _mm_subs_epu8, _mm_subs_epu16, _mm_testz_si128, _mm_xor_si128,
 };
 
+#[cfg(feature = "alloc")]
+use crate::utf8::simd::to_well_formed_streaming;
 use crate::{
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
         load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
-        run_three_byte_inline, run_two_byte_inline, to_well_formed_streaming,
+        run_three_byte_inline, run_two_byte_inline,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -61,6 +63,7 @@ impl Utf8Vector for U8x16 {
         // SAFETY: see above.
         Self(unsafe { _mm_loadu_si128(ptr.cast::<__m128i>()) })
     }
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     unsafe fn store(self, ptr: *mut u8) {
         // SAFETY: see above.
@@ -533,6 +536,7 @@ pub(crate) unsafe fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf
 ///
 /// # Safety
 /// The CPU must support SSE4.1.
+#[cfg(feature = "alloc")]
 #[target_feature(enable = "sse4.1")]
 #[cold]
 #[inline(never)]

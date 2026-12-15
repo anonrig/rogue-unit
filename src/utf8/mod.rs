@@ -7,12 +7,13 @@
 //! [WHATWG Encoding Standard]: https://encoding.spec.whatwg.org/#utf-8-decoder
 //! [Unicode]: https://www.unicode.org/versions/latest/core-spec/chapter-3/#G7404
 
+#[cfg(feature = "alloc")]
 use alloc::{borrow::Cow, string::String};
 use core::{fmt, str};
 
 #[cfg_attr(
     not(any(
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(
             target_arch = "x86_64",
             any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
@@ -24,7 +25,7 @@ use core::{fmt, str};
         all(target_arch = "wasm32", target_feature = "simd128"),
         feature = "portable-simd"
     )),
-    allow(dead_code, reason = "no SIMD backend in this build")
+    allow(dead_code, reason = "no full SIMD UTF-8 backend in this build")
 )]
 pub(crate) mod simd;
 
@@ -210,11 +211,15 @@ const fn is_continuation(byte: u8) -> bool {
 /// replaced following the WHATWG Encoding Standard ("maximal subparts"), which is also what
 /// `TextDecoder` and [`String::from_utf8_lossy`] do.
 ///
+/// Requires the `alloc` feature (enabled by default).
+///
 /// ```
 /// use std::borrow::Cow;
 /// assert!(matches!(rogue_unit::utf8::to_well_formed(b"hello"), Cow::Borrowed("hello")));
 /// assert_eq!(rogue_unit::utf8::to_well_formed(b"\xF0\x9F\x41"), "\u{FFFD}A");
 /// ```
+#[cfg(feature = "alloc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[must_use]
 #[inline]
 pub fn to_well_formed(bytes: &[u8]) -> Cow<'_, str> {
@@ -230,6 +235,7 @@ pub fn to_well_formed(bytes: &[u8]) -> Cow<'_, str> {
 }
 
 /// Scalar fallback for [`to_well_formed`] on targets without a SIMD backend.
+#[cfg(feature = "alloc")]
 #[allow(dead_code)]
 #[cold]
 pub(crate) fn scalar_to_well_formed_slow(bytes: &[u8], first_block: usize) -> String {

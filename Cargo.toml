@@ -45,9 +45,12 @@ repository.workspace = true
 
 [features]
 default = ["std"]
+# Allocating APIs (`Cow`, `String`, `Vec`: `utf8::to_well_formed`, `utf16::to_well_formed`).
+# Disable default features (without `alloc`) for a zero-allocator `no_std` build.
+alloc = []
 # Runtime CPU feature detection (AVX-512, AVX2, SSE4.1 on x86/x86_64). Without it,
 # only features enabled at compile time (e.g. `-C target-cpu=native`) are used.
-std = []
+std = ["alloc"]
 # Nightly-only backend built on the experimental `core::simd` portable SIMD API.
 portable-simd = []
 
