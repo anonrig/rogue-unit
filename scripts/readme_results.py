@@ -57,7 +57,14 @@ def main():
     def ratio(group, row, other):
         return v(group, row, OURS) / v(group, row, other)
 
+    def fmt_ours(group, row, col=OURS):
+        val = v(group, row, col)
+        top = max(v(group, row, c) for c in columns[group])
+        s = f"{val:.1f}" if val < 100 else f"{val:.0f}"
+        return f"**{s}**" if val >= top * 0.995 else s
+
     cjk = "utf8/validate/cjk"
+    latin = "utf8/validate/latin"
     emoji16 = "utf16/is_well_formed/emoji"
     ascii16 = "utf16/is_well_formed/ascii"
     cow = "utf16/to_well_formed"
@@ -66,7 +73,7 @@ def main():
         "## Benchmarks",
         "",
         "Median throughput in **GiB/s** (higher is better), measured with",
-        "[criterion](https://github.com/bheisler/criterion.rs) on an **Apple M4 Pro** (macOS,",
+        "[criterion](https://github.com/bheisler/criterion.rs) on an **Apple M5 Max** (macOS,",
         'Rust 1.100, `lto = "fat"`, `codegen-units = 1`). In each row, the fastest result',
         "(within 0.5%) is **bold**. To reproduce, run `cargo bench -p rogue-unit-bench`, then",
         "`python3 scripts/readme_results.py`.",
@@ -75,19 +82,22 @@ def main():
         "",
         "| task (64 KiB / 32 Ki units) | rogue-unit | best competitor | vs. `std` |",
         "|---|---:|---:|---:|",
-        f"| UTF-8 validation, CJK text | **{v(cjk, '65536', OURS):.1f}** | "
+        f"| UTF-8 validation, Latin text | {fmt_ours(latin, '65536')} | "
+        f"{best(latin, '65536')} | "
+        f"{ratio(latin, '65536', 'std'):.1f}× |",
+        f"| UTF-8 validation, CJK text | {fmt_ours(cjk, '65536')} | "
         f"{best(cjk, '65536')} | "
         f"{ratio(cjk, '65536', 'std'):.1f}× |",
-        f"| UTF-8 validation, ASCII | **{v('utf8/validate/ascii', '65536', OURS):.0f}** | "
+        f"| UTF-8 validation, ASCII | {fmt_ours('utf8/validate/ascii', '65536')} | "
         f"{best('utf8/validate/ascii', '65536')} | {ratio('utf8/validate/ascii', '65536', 'std'):.1f}× |",
-        f"| `isWellFormed`, no surrogates | **{v(ascii16, '32768', OURS):.1f}** | "
+        f"| `isWellFormed`, no surrogates | {fmt_ours(ascii16, '32768')} | "
         f"{best(ascii16, '32768')} | {ratio(ascii16, '32768', 'std'):.1f}× |",
-        f"| `isWellFormed`, emoji | **{v(emoji16, '32768', OURS):.1f}** | "
+        f"| `isWellFormed`, emoji | {fmt_ours(emoji16, '32768')} | "
         f"{best(emoji16, '32768')} | {ratio(emoji16, '32768', 'std'):.1f}× |",
-        f"| `toWellFormed`, well-formed input | **{v(cow, 'valid-mixed', 'rogue-unit (Cow)'):.1f}** | "
+        f"| `toWellFormed`, well-formed input | {fmt_ours(cow, 'valid-mixed', 'rogue-unit (Cow)')} | "
         f"{best(cow, 'valid-mixed')} | "
         f"{v(cow, 'valid-mixed', 'rogue-unit (Cow)') / v(cow, 'valid-mixed', 'std (collect)'):.0f}× |",
-        f"| `toWellFormed`, a lone surrogate every 256 units | **{v(cow, 'lone-every-256', 'rogue-unit (Cow)'):.1f}** | "
+        f"| `toWellFormed`, a lone surrogate every 256 units | {fmt_ours(cow, 'lone-every-256', 'rogue-unit (Cow)')} | "
         f"{best(cow, 'lone-every-256')} | "
         f"{v(cow, 'lone-every-256', 'rogue-unit (Cow)') / v(cow, 'lone-every-256', 'std (collect)'):.0f}× |",
         "",
@@ -133,9 +143,9 @@ def main():
     md += [
         "### UTF-8 lossy decoding: `utf8::to_well_formed`, like `TextDecoder` (64 KiB `mixed`)",
         "",
-        "Valid input is returned without copying. With errors, this crate re-validates from",
-        "each error, which loses to the streaming decoders when errors are dense (see",
-        "[Limitations](#limitations)).",
+        "Valid input is returned without copying. Invalid input is decoded in a single streaming",
+        "SIMD pass (`to_well_formed_streaming`), adapting between 4-block sparse stepping and",
+        "single-vector dense stepping with inline short-span copies.",
         "",
         t("utf8/to_well_formed"),
         "",
