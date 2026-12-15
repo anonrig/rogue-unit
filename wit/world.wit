@@ -1,0 +1,68 @@
+package rogue-unit:encoding@0.2.0;
+
+/// Fast SIMD UTF-8 validation and WHATWG lossy replacement (`to_well_formed`).
+interface utf8 {
+    /// Exact UTF-8 validation error, matching `core::str::Utf8Error` and WHATWG maximal
+    /// subpart semantics.
+    record utf8-error {
+        /// Byte offset of the first invalid sequence (`bytes[..valid-up-to]` is valid UTF-8).
+        valid-up-to: u64,
+        /// Length of the invalid byte sequence, or `none` if truncated at EOF.
+        error-len: option<u8>,
+    }
+
+    /// Return `true` if `bytes` is valid UTF-8.
+    is-valid: func(bytes: list<u8>) -> bool;
+
+    /// Validate `bytes` as UTF-8, returning the valid string or exact error location.
+    validate: func(bytes: list<u8>) -> result<string, utf8-error>;
+
+    /// Decode `bytes` to valid UTF-8, replacing each maximal invalid subpart with U+FFFD.
+    to-well-formed: func(bytes: list<u8>) -> string;
+}
+
+/// Fast SIMD UTF-16 `isWellFormed` and `toWellFormed` (ECMA-262) on code units and
+/// UTF-16LE / UTF-16BE byte slices.
+interface utf16 {
+    /// Return `true` if `units` contains no lone surrogates (`String.prototype.isWellFormed`).
+    is-well-formed: func(units: list<u16>) -> bool;
+
+    /// Return the code-unit index of the first lone surrogate, or `none` if well-formed.
+    first-lone-surrogate: func(units: list<u16>) -> option<u64>;
+
+    /// Replace every lone surrogate in `units` with U+FFFD (`String.prototype.toWellFormed`).
+    to-well-formed: func(units: list<u16>) -> list<u16>;
+
+    /// Return `true` if `bytes` is well-formed UTF-16LE (odd-length slices are false).
+    is-well-formed-le-bytes: func(bytes: list<u8>) -> bool;
+
+    /// Return `true` if `bytes` is well-formed UTF-16BE (odd-length slices are false).
+    is-well-formed-be-bytes: func(bytes: list<u8>) -> bool;
+
+    /// Return the byte offset of the first lone surrogate (or trailing odd byte) in UTF-16LE.
+    first-lone-surrogate-le-bytes: func(bytes: list<u8>) -> option<u64>;
+
+    /// Return the byte offset of the first lone surrogate (or trailing odd byte) in UTF-16BE.
+    first-lone-surrogate-be-bytes: func(bytes: list<u8>) -> option<u64>;
+
+    /// Replace lone surrogates in even-length UTF-16LE `bytes` with U+FFFD (LE).
+    /// Returns an error if `bytes` has an odd length.
+    to-well-formed-le-bytes: func(bytes: list<u8>) -> result<list<u8>, string>;
+
+    /// Replace lone surrogates in even-length UTF-16BE `bytes` with U+FFFD (BE).
+    /// Returns an error if `bytes` has an odd length.
+    to-well-formed-be-bytes: func(bytes: list<u8>) -> result<list<u8>, string>;
+}
+
+/// Runtime backend introspection.
+interface info {
+    /// Name of the compiled SIMD backend (`"wasm-simd128"`, `"scalar"`, etc.).
+    backend: func() -> string;
+}
+
+/// Standalone WebAssembly Component world exporting all `rogue-unit` interfaces.
+world rogue-unit {
+    export utf8;
+    export utf16;
+    export info;
+}

@@ -1,0 +1,25 @@
+[package]
+name = "rogue-unit-component"
+version = "0.2.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Zero-import WebAssembly Component Model (WIT / WASI Preview 2) bindings for rogue-unit"
+
+# Standalone workspace so root `rogue-unit` remains zero-dependency `no_std`.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dlmalloc = { version = "0.2", features = ["global"] }
+rogue-unit = { path = "..", default-features = false, features = ["alloc"] }
+wit-bindgen = { version = "0.61", default-features = false, features = ["macros"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

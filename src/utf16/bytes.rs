@@ -16,7 +16,10 @@ use alloc::{borrow::Cow, vec::Vec};
 
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -28,7 +31,10 @@ use super::{scalar, simd::REPLACEMENT};
 /// U+FFFD encoded in `LE` (true) or `BE` (false) byte order, viewed as a native `u16`.
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -215,7 +221,10 @@ unsafe fn fix_units_swar<const LE: bool>(
 /// bytes (`2 * LANES` bytes). Reuses each backend's [`Utf16Mask`].
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -236,7 +245,10 @@ trait BytesVec<const LE: bool>: Copy {
 
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -251,7 +263,10 @@ unsafe fn load4_bytes<const LE: bool, V: BytesVec<LE>>(ptr: *const u8) -> [V; 4]
 
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -271,7 +286,10 @@ unsafe fn store4_bytes<const LE: bool, V: BytesVec<LE>>(v: [V; 4], ptr: *mut u8)
 
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -320,7 +338,10 @@ unsafe fn check_byte_block<const LE: bool, V: BytesVec<LE>>(
 /// Generic zero-swap SIMD byte-slice validator for any [`BytesVec`].
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -409,7 +430,10 @@ unsafe fn find_lone_bytes_simd<const LE: bool, V: BytesVec<LE>>(
 /// to `dst` when `!IN_PLACE`).
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -487,7 +511,10 @@ unsafe fn fix_byte_block<const LE: bool, V: BytesVec<LE>, const IN_PLACE: bool>(
 /// Generic zero-swap SIMD byte-slice replacement for any [`BytesVec`].
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
-    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
@@ -692,90 +719,123 @@ mod neon_bytes {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+    target_feature = "simd128"
+))]
 mod wasm_bytes {
+    #[cfg(target_arch = "wasm32")]
+    use core::arch::wasm32 as arch;
+    #[cfg(target_arch = "wasm64")]
+    use core::arch::wasm64 as arch;
+
     #[cfg(target_feature = "relaxed-simd")]
-    use core::arch::wasm32::i16x8_relaxed_laneselect;
+    use arch::i16x8_relaxed_laneselect;
     #[cfg(not(target_feature = "relaxed-simd"))]
-    use core::arch::wasm32::v128_bitselect;
-    use core::arch::wasm32::{
-        u16x8_eq, u16x8_splat, v128, v128_and, v128_any_true, v128_load, v128_or, v128_store,
+    use arch::v128_bitselect;
+    use arch::{
+        i8x16_eq, i8x16_shuffle, i8x16_sub, u8x16_lt, u8x16_min, u8x16_splat, u16x8_splat, v128,
+        v128_and, v128_any_true, v128_load, v128_store,
     };
 
-    use crate::arch::wasm::M16x8;
+    use crate::arch::wasm::M16x16;
 
     use super::{BytesVec, find_lone_bytes_simd, fix_bytes_simd, repl_ne_u16};
 
     #[derive(Clone, Copy)]
-    struct BytesWasm(v128);
+    struct BytesWasm(v128, v128);
+
+    impl BytesWasm {
+        #[inline(always)]
+        fn hi<const LE: bool>(self) -> v128 {
+            if LE {
+                i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(
+                    self.0, self.1,
+                )
+            } else {
+                i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(
+                    self.0, self.1,
+                )
+            }
+        }
+    }
 
     impl<const LE: bool> BytesVec<LE> for BytesWasm {
-        type Mask = M16x8;
-        const LANES: usize = 8;
+        type Mask = M16x16;
+        const LANES: usize = 16;
 
         #[inline(always)]
         unsafe fn load(ptr: *const u8) -> Self {
-            // SAFETY: caller guarantees `ptr` is valid for 16 bytes.
-            Self(unsafe { v128_load(ptr.cast::<v128>()) })
+            // SAFETY: caller guarantees `ptr` is valid for 32 bytes.
+            unsafe { Self(v128_load(ptr.cast::<v128>()), v128_load(ptr.add(16).cast::<v128>())) }
         }
         #[inline(always)]
         unsafe fn store(self, ptr: *mut u8) {
-            // SAFETY: caller guarantees `ptr` is valid for 16 bytes.
-            unsafe { v128_store(ptr.cast::<v128>(), self.0) }
+            // SAFETY: caller guarantees `ptr` is valid for 32 bytes.
+            unsafe {
+                v128_store(ptr.cast::<v128>(), self.0);
+                v128_store(ptr.add(16).cast::<v128>(), self.1);
+            }
         }
         #[inline(always)]
         unsafe fn any_surrogate(self) -> bool {
-            let f8 = u16x8_splat(if LE { 0xF800 } else { 0x00F8 });
-            let d8 = u16x8_splat(if LE { 0xD800 } else { 0x00D8 });
-            v128_any_true(u16x8_eq(v128_and(self.0, f8), d8))
+            let s = i8x16_sub(self.hi::<LE>(), u8x16_splat(0xD8));
+            v128_any_true(u8x16_lt(s, u8x16_splat(8)))
         }
         #[inline(always)]
         unsafe fn any_surrogate4(v: &[Self; 4]) -> bool {
-            let f8 = u16x8_splat(if LE { 0xF800 } else { 0x00F8 });
-            let d8 = u16x8_splat(if LE { 0xD800 } else { 0x00D8 });
-            let s0 = u16x8_eq(v128_and(v[0].0, f8), d8);
-            let s1 = u16x8_eq(v128_and(v[1].0, f8), d8);
-            let s2 = u16x8_eq(v128_and(v[2].0, f8), d8);
-            let s3 = u16x8_eq(v128_and(v[3].0, f8), d8);
-            v128_any_true(v128_or(v128_or(s0, s1), v128_or(s2, s3)))
+            let d8 = u8x16_splat(0xD8);
+            let s0 = i8x16_sub(v[0].hi::<LE>(), d8);
+            let s1 = i8x16_sub(v[1].hi::<LE>(), d8);
+            let s2 = i8x16_sub(v[2].hi::<LE>(), d8);
+            let s3 = i8x16_sub(v[3].hi::<LE>(), d8);
+            let min = u8x16_min(u8x16_min(s0, s1), u8x16_min(s2, s3));
+            v128_any_true(u8x16_lt(min, u8x16_splat(8)))
         }
         #[inline(always)]
         unsafe fn any_surrogate8(ptr: *const u8) -> bool {
-            let f8 = u16x8_splat(if LE { 0xF800 } else { 0x00F8 });
-            let d8 = u16x8_splat(if LE { 0xD800 } else { 0x00D8 });
-            // SAFETY: caller guarantees `ptr` is valid for 128 bytes.
+            let d8 = u8x16_splat(0xD8);
+            // SAFETY: caller guarantees `ptr` is valid for 256 bytes.
             unsafe {
-                let s0 = u16x8_eq(v128_and(<Self as BytesVec<LE>>::load(ptr).0, f8), d8);
-                let s1 = u16x8_eq(v128_and(<Self as BytesVec<LE>>::load(ptr.add(16)).0, f8), d8);
-                let s2 = u16x8_eq(v128_and(<Self as BytesVec<LE>>::load(ptr.add(32)).0, f8), d8);
-                let s3 = u16x8_eq(v128_and(<Self as BytesVec<LE>>::load(ptr.add(48)).0, f8), d8);
-                let s4 = u16x8_eq(v128_and(<Self as BytesVec<LE>>::load(ptr.add(64)).0, f8), d8);
-                let s5 = u16x8_eq(v128_and(<Self as BytesVec<LE>>::load(ptr.add(80)).0, f8), d8);
-                let s6 = u16x8_eq(v128_and(<Self as BytesVec<LE>>::load(ptr.add(96)).0, f8), d8);
-                let s7 = u16x8_eq(v128_and(<Self as BytesVec<LE>>::load(ptr.add(112)).0, f8), d8);
-                let m0 = v128_or(v128_or(s0, s1), v128_or(s2, s3));
-                let m1 = v128_or(v128_or(s4, s5), v128_or(s6, s7));
-                v128_any_true(v128_or(m0, m1))
+                let s0 = i8x16_sub(<Self as BytesVec<LE>>::load(ptr).hi::<LE>(), d8);
+                let s1 = i8x16_sub(<Self as BytesVec<LE>>::load(ptr.add(32)).hi::<LE>(), d8);
+                let s2 = i8x16_sub(<Self as BytesVec<LE>>::load(ptr.add(64)).hi::<LE>(), d8);
+                let s3 = i8x16_sub(<Self as BytesVec<LE>>::load(ptr.add(96)).hi::<LE>(), d8);
+                let s4 = i8x16_sub(<Self as BytesVec<LE>>::load(ptr.add(128)).hi::<LE>(), d8);
+                let s5 = i8x16_sub(<Self as BytesVec<LE>>::load(ptr.add(160)).hi::<LE>(), d8);
+                let s6 = i8x16_sub(<Self as BytesVec<LE>>::load(ptr.add(192)).hi::<LE>(), d8);
+                let s7 = i8x16_sub(<Self as BytesVec<LE>>::load(ptr.add(224)).hi::<LE>(), d8);
+                let m0 = u8x16_min(u8x16_min(s0, s1), u8x16_min(s2, s3));
+                let m1 = u8x16_min(u8x16_min(s4, s5), u8x16_min(s6, s7));
+                v128_any_true(u8x16_lt(u8x16_min(m0, m1), u8x16_splat(8)))
             }
         }
         #[inline(always)]
-        unsafe fn classify(self) -> (M16x8, M16x8) {
-            let fc = u16x8_splat(if LE { 0xFC00 } else { 0x00FC });
-            let d8 = u16x8_splat(if LE { 0xD800 } else { 0x00D8 });
-            let dc = u16x8_splat(if LE { 0xDC00 } else { 0x00DC });
-            let m = v128_and(self.0, fc);
-            (M16x8(u16x8_eq(m, d8)), M16x8(u16x8_eq(m, dc)))
+        unsafe fn classify(self) -> (M16x16, M16x16) {
+            let masked = v128_and(self.hi::<LE>(), u8x16_splat(0xFC));
+            (
+                M16x16(i8x16_eq(masked, u8x16_splat(0xD8))),
+                M16x16(i8x16_eq(masked, u8x16_splat(0xDC))),
+            )
         }
         #[inline(always)]
-        unsafe fn replace(self, mask: M16x8) -> Self {
+        unsafe fn replace(self, mask: M16x16) -> Self {
             let repl = u16x8_splat(repl_ne_u16::<LE>());
+            let lo_m =
+                i8x16_shuffle::<0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7>(mask.0, mask.0);
+            let hi_m = i8x16_shuffle::<8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15>(
+                mask.0, mask.0,
+            );
             #[cfg(target_feature = "relaxed-simd")]
             {
-                Self(i16x8_relaxed_laneselect(repl, self.0, mask.0))
+                Self(
+                    i16x8_relaxed_laneselect(repl, self.0, lo_m),
+                    i16x8_relaxed_laneselect(repl, self.1, hi_m),
+                )
             }
             #[cfg(not(target_feature = "relaxed-simd"))]
             {
-                Self(v128_bitselect(repl, self.0, mask.0))
+                Self(v128_bitselect(repl, self.0, lo_m), v128_bitselect(repl, self.1, hi_m))
             }
         }
     }
@@ -1248,7 +1308,10 @@ fn find_lone_units<const LE: bool>(ptr: *const u8, unit_len: usize) -> Option<us
     // SAFETY: `ptr` is valid for `2 * unit_len` bytes and NEON is baseline on AArch64.
     return unsafe { neon_bytes::find_lone::<LE>(ptr, unit_len) };
 
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ))]
     // SAFETY: `ptr` is valid for `2 * unit_len` bytes and SIMD128 is enabled.
     return unsafe { wasm_bytes::find_lone::<LE>(ptr, unit_len) };
 
@@ -1307,7 +1370,10 @@ unsafe fn fix_units<const LE: bool, const IN_PLACE: bool>(
         return;
     }
 
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ))]
     {
         // SAFETY: forwarded from the caller; SIMD128 is enabled.
         unsafe { wasm_bytes::fix::<LE, IN_PLACE>(src, dst, unit_len, start) };

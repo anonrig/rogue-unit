@@ -362,16 +362,17 @@ other targets), testing `(lane & 0x00F8) == 0x00D8` directly on non-native byte 
 | AVX2 | x86 / x86-64 (`x86-64-v3`: Intel Haswell+, AMD EPYC Zen 1–3) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SSE4.1 | x86 / x86-64 (`x86-64-v2`: older Xeons, Intel Atoms, AVX-masked VMs) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SSE2 | x86 / x86-64 baseline (every x86-64 CPU, even in `no_std` without `-C target-cpu=…`) | fallback when AVX-512/AVX2/SSE4.1 aren't available; full SIMD UTF-16 + ASCII-accelerated UTF-8 |
-| SIMD128 | WebAssembly (`wasm32`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` (plus optional `+relaxed-simd` for `i8x16_relaxed_swizzle` / `i16x8_relaxed_laneselect`) |
+| SIMD128 | WebAssembly (`wasm32`, plus nightly `wasm64` via `wasm64-simd`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` (16-lane high-byte UTF-16 packing via `i8x16.shuffle`, plus optional `+relaxed-simd` for `i8x16_relaxed_swizzle` / `i16x8_relaxed_laneselect`) |
 | `core::simd` | any target (`powerpc64`/`powerpc64le`, `s390x`, `loongarch64`, `riscv64`, etc.), nightly only | `portable-simd` feature, on targets without the above |
 | scalar | everything else | fallback; UTF-16 uses endian-independent SWAR (4 units per `u64`) |
 
 The algorithms are written once, generic over small traits (`Utf8Vector`, and
 `Utf16Vector` with its `Utf16Mask`). Each backend implements them with its intrinsics.
 The UTF-16 trait has semantic operations (`any_surrogate4`, `any_surrogate8`, `classify`,
-`replace`) rather than raw arithmetic, which lets NEON extract 16 high bytes with
-`vuzp2q_u8`, AVX-512 operate on native 32-bit opmasks (`__mmask32`), and SSE4.1 / AVX2 /
-Wasm / `core::simd` use 16-bit vector lanes. The generic functions are `#[inline(always)]`,
+`replace`) rather than raw arithmetic, which lets NEON (`vuzp2q_u8`) and WebAssembly
+SIMD128 (`i8x16.shuffle`) extract 16 high bytes per vector, AVX-512 operate on native
+32-bit opmasks (`__mmask32`), and SSE4.1 / AVX2 / SSE2 / `core::simd` use 16-bit vector
+lanes. The generic functions are `#[inline(always)]`,
 so they are compiled into each backend's `#[target_feature]` entry point with that
 backend's instructions (the pattern oxc's `oxc_simd` uses). On AArch64 and WebAssembly
 SIMD128 the public functions call SIMD code directly, with no dispatch at all.
@@ -470,7 +471,14 @@ cargo fmt --all
 cargo bench -p rogue-unit-bench              # criterion; see bench/
 python3 scripts/bench_report.py              # Markdown tables from target/criterion
 cd fuzz && cargo +nightly fuzz run utf8      # or utf16
+RUSTFLAGS="-C target-feature=+simd128" \
+  cargo build --manifest-path component/Cargo.toml --target wasm32-wasip2 --release
 ```
+
+`wit/world.wit` defines the `rogue-unit:encoding@0.2.0` WebAssembly Component Model
+interface (`utf8`, `utf16`, and `info`). The `#![no_std]` crate in `component/` compiles
+directly with stable `rustc --target wasm32-wasip2` into a zero-WASI-import component
+ready for Wasmtime, Spin, `jco`, Go, Python, or Rust hosts.
 
 ### Supported platforms
 
@@ -483,7 +491,7 @@ cd fuzz && cargo +nightly fuzz run utf8      # or utf16
 | Linux on x86-64 with SSE4.1 (`x86-64-v2`) | SSE4.1, detected at run time or enabled at compile time | tests, clippy, fuzzing |
 | Linux on x86-64 baseline / `no_std` (no `-C target-cpu`) | SSE2 (full SIMD UTF-16 + ASCII-accelerated UTF-8) | tests (zero-alloc + `alloc`), clippy |
 | Linux on x86 32-bit (`i686`) | AVX2 / SSE4.1 / SSE2, detected at run time or enabled at compile time | clippy |
-| WebAssembly (`wasm32` / WASI) | SIMD128 (`+simd128`, plus optional `+relaxed-simd`) or scalar | tests under Node.js WASI, clippy |
+| WebAssembly (`wasm32` / WASI P1 & P2 Component, nightly `wasm64`) | SIMD128 16-lane UTF-16 (`+simd128`, optional `+relaxed-simd`, nightly `wasm64-simd`) or scalar | WASI P1 tests + WASI P2 WIT Component (`wit/world.wit`, zero WASI imports) via `jco` under Node.js, `wasm64` nightly check, clippy |
 | PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), LoongArch (`loongarch64`), RISC-V (`riscv64`) | scalar/SWAR on stable, `core::simd` on nightly (`portable-simd`) | big-endian PowerPC tests under QEMU |
 
 The library has no OS-specific code: disabling default features requires only `core` (no

@@ -35,7 +35,10 @@ pub(crate) mod scalar;
                 feature = "std"
             )
         ),
-        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(
+            any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+            target_feature = "simd128"
+        ),
         feature = "portable-simd"
     )),
     allow(dead_code, reason = "no SIMD backend in this build")

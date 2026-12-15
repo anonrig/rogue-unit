@@ -23,6 +23,7 @@
 
 #![no_std]
 #![cfg_attr(feature = "portable-simd", feature(portable_simd))]
+#![cfg_attr(all(target_arch = "wasm64", feature = "wasm64-simd"), feature(simd_wasm64))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(feature = "alloc")]
@@ -168,7 +169,10 @@ pub mod __private {
     );
 
     /// The WebAssembly SIMD128 backend.
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ))]
     pub const WASM_SIMD128: Backend = backend!(
         "wasm-simd128",
         crate::arch::wasm::utf8_find_error_block,
@@ -232,7 +236,10 @@ pub mod __private {
         if crate::arch::has_sse2() {
             backends.push(&SSE2);
         }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(all(
+            any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+            target_feature = "simd128"
+        ))]
         backends.push(&WASM_SIMD128);
         #[cfg(feature = "portable-simd")]
         backends.push(&PORTABLE);
