@@ -22,7 +22,10 @@ use core::{fmt, str};
             any(target_arch = "x86", target_arch = "x86_64"),
             any(target_feature = "avx2", target_feature = "sse4.1", feature = "std")
         ),
-        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(
+            any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+            target_feature = "simd128"
+        ),
         feature = "portable-simd"
     )),
     allow(dead_code, reason = "no full SIMD UTF-8 backend in this build")

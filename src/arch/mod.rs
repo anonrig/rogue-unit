@@ -49,7 +49,10 @@ pub(crate) mod sse2;
     )
 ))]
 pub(crate) mod sse41;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(
+    any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+    target_feature = "simd128"
+))]
 pub(crate) mod wasm;
 
 use crate::{utf8, utf16};
@@ -82,7 +85,10 @@ pub fn backend() -> Backend {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     return Backend::Neon;
 
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(
+        any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+        target_feature = "simd128"
+    ))]
     return Backend::WasmSimd128;
 
     #[allow(unreachable_code)]
@@ -215,7 +221,7 @@ macro_rules! call_best {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         return neon::$name $(::<$($c),*>)? ($($arg),*);
 
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(all(any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")), target_feature = "simd128"))]
         return wasm::$name $(::<$($c),*>)? ($($arg),*);
 
         #[allow(unreachable_code)]
@@ -355,7 +361,10 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         assert_eq!(active, Backend::Neon);
 
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(all(
+            any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+            target_feature = "simd128"
+        ))]
         assert_eq!(active, Backend::WasmSimd128);
 
         #[cfg(all(

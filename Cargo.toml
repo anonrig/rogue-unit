@@ -53,6 +53,8 @@ alloc = []
 std = ["alloc"]
 # Nightly-only backend built on the experimental `core::simd` portable SIMD API.
 portable-simd = []
+# Nightly-only WebAssembly Memory64 (`wasm64`) SIMD128 support (`core::arch::wasm64`, rust#90599).
+wasm64-simd = []
 
 [lints]
 workspace = true
