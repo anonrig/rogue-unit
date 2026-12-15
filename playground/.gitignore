@@ -1,0 +1,6 @@
+node_modules/
+.cloudflare/
+dist/
+wasm/target/
+public/rogue_unit_wasm.wasm
+src/rogue_unit_wasm.wasm
