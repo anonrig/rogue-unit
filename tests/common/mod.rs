@@ -97,12 +97,37 @@ pub fn check_utf8(bytes: &[u8]) {
         }
         _ => panic!("validate({bytes:02X?}) = {actual:?}, std says {expected:?}"),
     }
+    let mut mut_copy = bytes.to_vec();
+    match (&expected, rogue_unit::utf8::validate_mut(&mut mut_copy)) {
+        (Ok(e), Ok(a)) => assert_eq!(a, *e, "validate_mut({bytes:02X?})"),
+        (Err(e), Err(a)) => {
+            assert_eq!(a.valid_up_to(), e.valid_up_to(), "validate_mut valid_up_to({bytes:02X?})");
+            assert_eq!(a.error_len(), e.error_len(), "validate_mut error_len({bytes:02X?})");
+        }
+        _ => panic!("validate_mut disagreed with std on {bytes:02X?}"),
+    }
+    let std_chunks: Vec<(&str, &[u8])> =
+        bytes.utf8_chunks().map(|c| (c.valid(), c.invalid())).collect();
+    let our_chunks: Vec<(&str, &[u8])> =
+        rogue_unit::utf8::chunks(bytes).map(|c| (c.valid(), c.invalid())).collect();
+    assert_eq!(our_chunks, std_chunks, "utf8::chunks({bytes:02X?})");
     #[cfg(feature = "alloc")]
-    assert_eq!(
-        rogue_unit::utf8::to_well_formed(bytes),
-        String::from_utf8_lossy(bytes),
-        "to_well_formed({bytes:02X?})"
-    );
+    {
+        let lossy = String::from_utf8_lossy(bytes);
+        assert_eq!(rogue_unit::utf8::to_well_formed(bytes), lossy, "to_well_formed({bytes:02X?})");
+        let mut into = String::from("pfx:");
+        rogue_unit::utf8::to_well_formed_into(bytes, &mut into);
+        assert_eq!(into, format!("pfx:{lossy}"), "to_well_formed_into({bytes:02X?})");
+        match (&expected, rogue_unit::utf8::validate_owned(bytes.to_vec())) {
+            (Ok(e), Ok(a)) => assert_eq!(a, *e, "validate_owned({bytes:02X?})"),
+            (Err(e), Err(a)) => {
+                assert_eq!(a.utf8_error().valid_up_to(), e.valid_up_to());
+                assert_eq!(a.utf8_error().error_len(), e.error_len());
+                assert_eq!(a.into_bytes(), bytes);
+            }
+            _ => panic!("validate_owned disagreed with std on {bytes:02X?}"),
+        }
+    }
 }
 
 /// Check every UTF-16 function of every backend against the spec transcription on `s`,

@@ -198,18 +198,19 @@ pub(crate) unsafe fn utf8_locate_error(bytes: &[u8], block: usize) -> utf8::Utf8
     utf8::locate_error_scalar(bytes, block)
 }
 
-/// See [`utf8::scalar_to_well_formed_slow`].
+/// See [`utf8::scalar_to_well_formed_into`].
 ///
 /// # Safety
 /// The CPU must support RVV 1.0 (`V`).
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-pub(crate) unsafe fn utf8_to_well_formed_slow(
+pub(crate) unsafe fn utf8_to_well_formed_into(
     bytes: &[u8],
     first_block: usize,
-) -> alloc::string::String {
-    utf8::scalar_to_well_formed_slow(bytes, first_block)
+    out: &mut alloc::vec::Vec<u8>,
+) {
+    utf8::scalar_to_well_formed_into(bytes, first_block, out);
 }
 
 /// Vector-length-agnostic RVV 1.0 UTF-16 `find_lone`.

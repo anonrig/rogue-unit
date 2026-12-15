@@ -352,3 +352,131 @@ fn utf16_bytes_odd_and_unaligned() {
         assert_eq!(&be_bad[unit_pos * 2..unit_pos * 2 + 2], &[0xFF, 0xFD]);
     }
 }
+
+#[test]
+fn utf8_stream_validator_arbitrary_splits() {
+    let repeat = if cfg!(miri) { 3 } else { 20 };
+    let long_valid = "Hello, Grüße, 世界, Привет, 🌍😀🚀!\n".repeat(repeat);
+    let mut long_invalid = long_valid.as_bytes().to_vec();
+    let bad_idx = long_invalid.len() / 2;
+    long_invalid[bad_idx] = 0xFF;
+
+    let cases: &[&[u8]] = &[
+        b"",
+        b"ascii only",
+        "Grüße, 世界 🌍😀".as_bytes(),
+        b"ab\xF0\x9F\x41",
+        b"ab\xF0\x9F\x98",
+        b"\xC0\xAF",
+        b"\xE0\x80\x80",
+        b"\xED\xA0\x80",
+        b"\xF0\x80\x80\x80",
+        b"\xF4\x90\x80\x80",
+        b"\x80",
+        long_valid.as_bytes(),
+        &long_invalid,
+    ];
+
+    for &input in cases {
+        let expected =
+            std::str::from_utf8(input).map(|_| ()).map_err(|e| (e.valid_up_to(), e.error_len()));
+        for step in [1usize, 2, 3, 5, 15, 17, 63, input.len().max(1)] {
+            let mut v = rogue_unit::utf8::StreamValidator::new();
+            let mut res = Ok(());
+            // Interleave empty chunks to make sure they are no-ops.
+            assert!(v.push(&[]).is_ok());
+            for chunk in input.chunks(step) {
+                if let Err(err) = v.push(chunk) {
+                    res = Err((err.valid_up_to(), err.error_len()));
+                    break;
+                }
+                assert!(v.push(&[]).is_ok());
+            }
+            if res.is_ok() {
+                res = v.finish().map_err(|e| (e.valid_up_to(), e.error_len()));
+            }
+            assert_eq!(res, expected, "utf8 StreamValidator step={step} input={input:02X?}");
+        }
+    }
+}
+
+#[test]
+fn utf16_stream_validator_arbitrary_splits() {
+    let repeat = if cfg!(miri) { 3 } else { 25 };
+    let long_valid: Vec<u16> = "Hello 世界 🌍😀🚀 Привет\n".repeat(repeat).encode_utf16().collect();
+    let mut long_lone = long_valid.clone();
+    let bad_idx = long_lone.len() / 2;
+    long_lone[bad_idx] = 0xD800;
+
+    let cases: &[&[u16]] = &[
+        &[],
+        &[0x0061],
+        &[0xD83D, 0xDE00],
+        &[0x0061, 0xD800, 0x0062],
+        &[0x0061, 0xDC00, 0x0062],
+        &[0x0061, 0xD800],
+        &[0xDE00, 0xD83D],
+        &[0xD800, 0xD83D, 0xDE00],
+        &long_valid,
+        &long_lone,
+    ];
+
+    for &units in cases {
+        let expected = common::spec_first_lone(units);
+        for step in [1usize, 2, 3, 7, 15, 17, 63, units.len().max(1)] {
+            let mut v = rogue_unit::utf16::StreamValidator::new();
+            let mut actual = None;
+            assert!(v.push(&[]).is_ok());
+            for chunk in units.chunks(step) {
+                if let Err(pos) = v.push(chunk) {
+                    actual = Some(pos);
+                    break;
+                }
+                assert!(v.push(&[]).is_ok());
+            }
+            if actual.is_none() {
+                actual = v.finish().err();
+            }
+            assert_eq!(actual, expected, "utf16 StreamValidator step={step}");
+        }
+
+        // Test LE & BE BytesStreamValidator (both even and +1 odd trailing byte!).
+        for extra_odd in [None, Some(0xAAu8)] {
+            let mut le: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let mut be: Vec<u8> = units.iter().flat_map(|u| u.to_be_bytes()).collect();
+            if let Some(b) = extra_odd {
+                le.push(b);
+                be.push(b);
+            }
+            let exp_le = rogue_unit::utf16::first_lone_surrogate_le_bytes(&le);
+            let exp_be = rogue_unit::utf16::first_lone_surrogate_be_bytes(&be);
+            for step in [1usize, 2, 3, 5, 17, 63, le.len().max(1)] {
+                let mut vle = rogue_unit::utf16::BytesStreamValidator::new_le();
+                let mut act_le = None;
+                for chunk in le.chunks(step) {
+                    if let Err(pos) = vle.push(chunk) {
+                        act_le = Some(pos);
+                        break;
+                    }
+                }
+                if act_le.is_none() {
+                    act_le = vle.finish().err();
+                }
+                assert_eq!(act_le, exp_le, "LE BytesStreamValidator step={step} odd={extra_odd:?}");
+
+                let mut vbe = rogue_unit::utf16::BytesStreamValidator::new_be();
+                let mut act_be = None;
+                for chunk in be.chunks(step) {
+                    if let Err(pos) = vbe.push(chunk) {
+                        act_be = Some(pos);
+                        break;
+                    }
+                }
+                if act_be.is_none() {
+                    act_be = vbe.finish().err();
+                }
+                assert_eq!(act_be, exp_be, "BE BytesStreamValidator step={step} odd={extra_odd:?}");
+            }
+        }
+    }
+}

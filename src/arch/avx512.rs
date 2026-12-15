@@ -25,7 +25,7 @@ use core::arch::x86_64::{
 };
 
 #[cfg(feature = "alloc")]
-use crate::utf8::simd::to_well_formed_streaming;
+use crate::utf8::simd::to_well_formed_streaming_into;
 use crate::{
     arch::{avx2, sse41},
     utf8::simd::{
@@ -861,7 +861,7 @@ pub(crate) unsafe fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf
     unsafe { locate_error_simd::<U8x64>(bytes, block) }
 }
 
-/// See [`to_well_formed_streaming`].
+/// See [`to_well_formed_streaming_into`].
 ///
 /// # Safety
 /// The CPU must support AVX-512F and AVX-512BW.
@@ -869,12 +869,219 @@ pub(crate) unsafe fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf
 #[target_feature(enable = "avx512f,avx512bw")]
 #[cold]
 #[inline(never)]
-pub(crate) unsafe fn utf8_to_well_formed_slow(
+pub(crate) unsafe fn utf8_to_well_formed_into(
     bytes: &[u8],
     first_block: usize,
-) -> alloc::string::String {
+    out: &mut alloc::vec::Vec<u8>,
+) {
     // SAFETY: the caller guarantees AVX-512F and AVX-512BW support.
-    unsafe { to_well_formed_streaming::<U8x64>(bytes, first_block) }
+    unsafe { to_well_formed_streaming_into::<U8x64>(bytes, first_block, out) }
+}
+
+/// Shuffle indices extracting the 64 odd bytes (high bytes of 64 little-endian `u16` code
+/// units) from two 512-bit ZMM vectors in one `vpermt2b` instruction (`avx512vbmi`).
+static ODD_BYTES_64: [u8; 64] = {
+    let mut a = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        a[i] = (2 * i + 1) as u8;
+        i += 1;
+    }
+    a
+};
+
+/// Native 64-bit AVX-512 opmask (`__mmask64`): bit `j` corresponds to UTF-16 lane `j`.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct M16x64(__mmask64);
+
+impl Utf16Mask for M16x64 {
+    #[inline(always)]
+    unsafe fn none() -> Self {
+        Self(0)
+    }
+    #[inline(always)]
+    unsafe fn from_last(last_set: bool) -> Self {
+        Self(if last_set { 1u64 << 63 } else { 0 })
+    }
+    #[inline(always)]
+    unsafe fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    #[inline(always)]
+    unsafe fn xor(self, other: Self) -> Self {
+        Self(self.0 ^ other.0)
+    }
+    #[inline(always)]
+    unsafe fn and_not(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+    #[inline(always)]
+    unsafe fn prev1(self, prev: Self) -> Self {
+        Self((self.0 << 1) | (prev.0 >> 63))
+    }
+    #[inline(always)]
+    unsafe fn next1(self, next: Self) -> Self {
+        Self((self.0 >> 1) | (next.0 << 63))
+    }
+    #[inline(always)]
+    unsafe fn any(self) -> bool {
+        self.0 != 0
+    }
+    #[inline(always)]
+    unsafe fn lane0_set(self) -> bool {
+        (self.0 & 1) != 0
+    }
+    #[inline(always)]
+    unsafe fn last_lane_set(self) -> bool {
+        (self.0 >> 63) != 0
+    }
+    #[inline(always)]
+    unsafe fn first_set(self) -> usize {
+        self.0.trailing_zeros() as usize
+    }
+}
+
+/// 64 UTF-16 code units (128 bytes) packed via single-instruction AVX-512 VBMI `vpermt2b`,
+/// checking 512 units (1 KiB) per clean reduction and operating directly on 64-bit opmasks
+/// with zero mask-expansion instructions for replacement.
+#[derive(Clone, Copy)]
+struct U16x64 {
+    lo: __m512i,
+    hi: __m512i,
+}
+
+impl U16x64 {
+    #[inline(always)]
+    unsafe fn high_bytes(self) -> __m512i {
+        // SAFETY: caller guarantees AVX-512F + AVX-512BW + AVX-512VBMI.
+        unsafe {
+            let idx = _mm512_loadu_si512(ODD_BYTES_64.as_ptr().cast::<__m512i>());
+            _mm512_permutex2var_epi8(self.lo, idx, self.hi)
+        }
+    }
+}
+
+impl Utf16Vector for U16x64 {
+    type Mask = M16x64;
+    const LANES: usize = 64;
+
+    #[inline(always)]
+    unsafe fn load(ptr: *const u16) -> Self {
+        // SAFETY: caller guarantees `ptr` is valid for 64 `u16`s (128 bytes).
+        unsafe {
+            Self {
+                lo: _mm512_loadu_si512(ptr.cast::<__m512i>()),
+                hi: _mm512_loadu_si512(ptr.add(32).cast::<__m512i>()),
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn store(self, ptr: *mut u16) {
+        // SAFETY: caller guarantees `ptr` is valid for 64 `u16`s (128 bytes).
+        unsafe {
+            _mm512_storeu_si512(ptr.cast::<__m512i>(), self.lo);
+            _mm512_storeu_si512(ptr.add(32).cast::<__m512i>(), self.hi);
+        }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate(self) -> bool {
+        // SAFETY: AVX-512F/BW/VBMI guaranteed by caller.
+        unsafe {
+            let s = _mm512_sub_epi8(self.high_bytes(), _mm512_set1_epi8(0xD8u8.cast_signed()));
+            _mm512_cmplt_epu8_mask(s, _mm512_set1_epi8(8)) != 0
+        }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate4(vecs: &[Self; 4]) -> bool {
+        // SAFETY: AVX-512F/BW/VBMI guaranteed by caller.
+        unsafe {
+            let d8 = _mm512_set1_epi8(0xD8u8.cast_signed());
+            let s0 = _mm512_sub_epi8(vecs[0].high_bytes(), d8);
+            let s1 = _mm512_sub_epi8(vecs[1].high_bytes(), d8);
+            let s2 = _mm512_sub_epi8(vecs[2].high_bytes(), d8);
+            let s3 = _mm512_sub_epi8(vecs[3].high_bytes(), d8);
+            let min = _mm512_min_epu8(_mm512_min_epu8(s0, s1), _mm512_min_epu8(s2, s3));
+            _mm512_cmplt_epu8_mask(min, _mm512_set1_epi8(8)) != 0
+        }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate8(ptr: *const u16) -> bool {
+        // SAFETY: caller guarantees `ptr` is valid for 512 `u16`s (1,024 bytes).
+        unsafe {
+            let d8 = _mm512_set1_epi8(0xD8u8.cast_signed());
+            let s0 = _mm512_sub_epi8(Self::load(ptr).high_bytes(), d8);
+            let s1 = _mm512_sub_epi8(Self::load(ptr.add(64)).high_bytes(), d8);
+            let s2 = _mm512_sub_epi8(Self::load(ptr.add(128)).high_bytes(), d8);
+            let s3 = _mm512_sub_epi8(Self::load(ptr.add(192)).high_bytes(), d8);
+            let s4 = _mm512_sub_epi8(Self::load(ptr.add(256)).high_bytes(), d8);
+            let s5 = _mm512_sub_epi8(Self::load(ptr.add(320)).high_bytes(), d8);
+            let s6 = _mm512_sub_epi8(Self::load(ptr.add(384)).high_bytes(), d8);
+            let s7 = _mm512_sub_epi8(Self::load(ptr.add(448)).high_bytes(), d8);
+            let m0 = _mm512_min_epu8(_mm512_min_epu8(s0, s1), _mm512_min_epu8(s2, s3));
+            let m1 = _mm512_min_epu8(_mm512_min_epu8(s4, s5), _mm512_min_epu8(s6, s7));
+            _mm512_cmplt_epu8_mask(_mm512_min_epu8(m0, m1), _mm512_set1_epi8(8)) != 0
+        }
+    }
+    #[inline(always)]
+    unsafe fn classify(self) -> (M16x64, M16x64) {
+        // SAFETY: AVX-512F/BW/VBMI guaranteed by caller.
+        unsafe {
+            let masked =
+                _mm512_and_si512(self.high_bytes(), _mm512_set1_epi8(0xFCu8.cast_signed()));
+            (
+                M16x64(_mm512_cmpeq_epi8_mask(masked, _mm512_set1_epi8(0xD8u8.cast_signed()))),
+                M16x64(_mm512_cmpeq_epi8_mask(masked, _mm512_set1_epi8(0xDCu8.cast_signed()))),
+            )
+        }
+    }
+    #[inline(always)]
+    unsafe fn replace(self, mask: M16x64) -> Self {
+        let lo_mask = mask.0 as __mmask32;
+        let hi_mask = (mask.0 >> 32) as __mmask32;
+        // SAFETY: AVX-512F/BW guaranteed by caller.
+        unsafe {
+            let repl = _mm512_set1_epi16(-3 /* 0xFFFD */);
+            Self {
+                lo: _mm512_mask_mov_epi16(self.lo, lo_mask, repl),
+                hi: _mm512_mask_mov_epi16(self.hi, hi_mask, repl),
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn replace_in_place(self, mask: M16x64, ptr: *mut u16) {
+        let lo_mask = mask.0 as __mmask32;
+        let hi_mask = (mask.0 >> 32) as __mmask32;
+        // SAFETY: AVX-512F/BW guaranteed by caller; `ptr` is valid for 64 `u16`s.
+        unsafe {
+            let repl = _mm512_set1_epi16(-3 /* 0xFFFD */);
+            if lo_mask != 0 {
+                _mm512_mask_storeu_epi16(ptr.cast::<i16>(), lo_mask, repl);
+            }
+            if hi_mask != 0 {
+                _mm512_mask_storeu_epi16(ptr.add(32).cast::<i16>(), hi_mask, repl);
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[inline(never)]
+unsafe fn avx512_utf16_find_lone_vbmi(s: &[u16]) -> Option<usize> {
+    // SAFETY: caller guarantees AVX-512F + AVX-512BW + AVX-512VBMI.
+    unsafe { find_lone_generic::<U16x64>(s) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[inline(never)]
+unsafe fn avx512_utf16_fix_vbmi<const IN_PLACE: bool>(
+    src: *const u16,
+    dst: *mut u16,
+    len: usize,
+    start: usize,
+) {
+    // SAFETY: caller guarantees AVX-512F + AVX-512BW + AVX-512VBMI and pointer validity.
+    unsafe { fix_generic::<U16x64, IN_PLACE>(src, dst, len, start) }
 }
 
 /// See [`find_lone_generic`].
@@ -889,6 +1096,8 @@ pub(crate) unsafe fn utf16_find_lone(s: &[u16]) -> Option<usize> {
             find_lone_generic::<sse41::U16x8>(s)
         } else if s.len() < U16x32::LANES {
             find_lone_generic::<avx2::U16x16>(s)
+        } else if s.len() >= U16x64::LANES && has_avx512vbmi() {
+            avx512_utf16_find_lone_vbmi(s)
         } else {
             find_lone_generic::<U16x32>(s)
         }
@@ -913,6 +1122,8 @@ pub(crate) unsafe fn utf16_fix<const IN_PLACE: bool>(
             fix_generic::<sse41::U16x8, IN_PLACE>(src, dst, len, start);
         } else if rem < U16x32::LANES {
             fix_generic::<avx2::U16x16, IN_PLACE>(src, dst, len, start);
+        } else if rem >= U16x64::LANES && has_avx512vbmi() {
+            avx512_utf16_fix_vbmi::<IN_PLACE>(src, dst, len, start);
         } else {
             fix_generic::<U16x32, IN_PLACE>(src, dst, len, start);
         }

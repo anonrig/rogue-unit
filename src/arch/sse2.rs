@@ -269,15 +269,16 @@ pub(crate) unsafe fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf
     crate::utf8::locate_error_scalar(bytes, block)
 }
 
-/// See [`crate::utf8::scalar_to_well_formed_slow`].
+/// See [`crate::utf8::scalar_to_well_formed_into`].
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-pub(crate) unsafe fn utf8_to_well_formed_slow(
+pub(crate) unsafe fn utf8_to_well_formed_into(
     bytes: &[u8],
     first_block: usize,
-) -> alloc::string::String {
-    crate::utf8::scalar_to_well_formed_slow(bytes, first_block)
+    out: &mut alloc::vec::Vec<u8>,
+) {
+    crate::utf8::scalar_to_well_formed_into(bytes, first_block, out);
 }
 
 /// See [`find_lone_generic`].

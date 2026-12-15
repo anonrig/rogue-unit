@@ -23,6 +23,15 @@ use alloc::{borrow::Cow, vec::Vec};
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 use super::simd::Utf16Mask;
@@ -38,6 +47,15 @@ use super::{scalar, simd::REPLACEMENT};
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 #[inline(always)]
@@ -228,6 +246,15 @@ unsafe fn fix_units_swar<const LE: bool>(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 trait BytesVec<const LE: bool>: Copy {
@@ -252,6 +279,15 @@ trait BytesVec<const LE: bool>: Copy {
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 #[inline(always)]
@@ -270,6 +306,15 @@ unsafe fn load4_bytes<const LE: bool, V: BytesVec<LE>>(ptr: *const u8) -> [V; 4]
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 #[inline(always)]
@@ -293,6 +338,15 @@ unsafe fn store4_bytes<const LE: bool, V: BytesVec<LE>>(v: [V; 4], ptr: *mut u8)
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 #[inline(always)]
@@ -345,6 +399,15 @@ unsafe fn check_byte_block<const LE: bool, V: BytesVec<LE>>(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 #[inline(always)]
@@ -437,6 +500,15 @@ unsafe fn find_lone_bytes_simd<const LE: bool, V: BytesVec<LE>>(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 #[inline(always)]
@@ -518,6 +590,15 @@ unsafe fn fix_byte_block<const LE: bool, V: BytesVec<LE>, const IN_PLACE: bool>(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
         any(target_feature = "sse2", feature = "std")
+    ),
+    all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(
+            target_feature = "lsx",
+            target_feature = "lasx",
+            all(target_os = "linux", feature = "std")
+        )
     )
 ))]
 #[inline(always)]
@@ -1296,6 +1377,149 @@ mod avx512_bytes {
     }
 }
 
+#[cfg(all(
+    target_arch = "loongarch64",
+    feature = "loongarch-simd",
+    any(
+        target_feature = "lsx",
+        target_feature = "lasx",
+        all(target_os = "linux", feature = "std")
+    )
+))]
+#[allow(clippy::incompatible_msrv, reason = "opt-in loongarch-simd feature targets Rust 1.101+")]
+mod lsx_bytes {
+    use core::arch::loongarch64::{
+        lsx_vand_v, lsx_vbitsel_v, lsx_vilvh_b, lsx_vilvl_b, lsx_vld, lsx_vmin_bu, lsx_vmskltz_b,
+        lsx_vpickev_b, lsx_vpickod_b, lsx_vpickve2gr_wu, lsx_vreplgr2vr_b, lsx_vreplgr2vr_h,
+        lsx_vseq_b, lsx_vslt_bu, lsx_vst, lsx_vsub_b, m128i,
+    };
+
+    use crate::arch::loongarch::M16x16;
+
+    use super::{BytesVec, find_lone_bytes_simd, fix_bytes_simd, repl_ne_u16};
+
+    #[derive(Clone, Copy)]
+    struct BytesLsx(m128i, m128i);
+
+    impl BytesLsx {
+        #[inline(always)]
+        unsafe fn hi<const LE: bool>(self) -> m128i {
+            // `lsx_vpickod_b(hi, lo)` extracts odd bytes (LE high bytes); `lsx_vpickev_b(hi, lo)`
+            // extracts even bytes (BE high bytes) directly without byte-swapping.
+            // SAFETY: caller guarantees LSX support.
+            unsafe {
+                if LE { lsx_vpickod_b(self.1, self.0) } else { lsx_vpickev_b(self.1, self.0) }
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn movemask_b(v: m128i) -> u32 {
+        // SAFETY: caller guarantees LSX support.
+        unsafe { lsx_vpickve2gr_wu::<0>(lsx_vmskltz_b(v)) & 0xFFFF }
+    }
+
+    impl<const LE: bool> BytesVec<LE> for BytesLsx {
+        type Mask = M16x16;
+        const LANES: usize = 16;
+
+        #[inline(always)]
+        unsafe fn load(ptr: *const u8) -> Self {
+            // SAFETY: caller guarantees `ptr` is valid for 32 bytes and LSX is enabled.
+            unsafe { Self(lsx_vld::<0>(ptr.cast::<i8>()), lsx_vld::<0>(ptr.add(16).cast::<i8>())) }
+        }
+        #[inline(always)]
+        unsafe fn store(self, ptr: *mut u8) {
+            // SAFETY: caller guarantees `ptr` is valid for 32 bytes and LSX is enabled.
+            unsafe {
+                lsx_vst::<0>(self.0, ptr.cast::<i8>());
+                lsx_vst::<0>(self.1, ptr.add(16).cast::<i8>());
+            }
+        }
+        #[inline(always)]
+        unsafe fn any_surrogate(self) -> bool {
+            // SAFETY: LSX is enabled.
+            unsafe {
+                let d8 = lsx_vreplgr2vr_b(i32::from(0xD8u8.cast_signed()));
+                let s = lsx_vsub_b(self.hi::<LE>(), d8);
+                movemask_b(lsx_vslt_bu(s, lsx_vreplgr2vr_b(8))) != 0
+            }
+        }
+        #[inline(always)]
+        unsafe fn any_surrogate4(v: &[Self; 4]) -> bool {
+            // SAFETY: LSX is enabled.
+            unsafe {
+                let d8 = lsx_vreplgr2vr_b(i32::from(0xD8u8.cast_signed()));
+                let s0 = lsx_vsub_b(v[0].hi::<LE>(), d8);
+                let s1 = lsx_vsub_b(v[1].hi::<LE>(), d8);
+                let s2 = lsx_vsub_b(v[2].hi::<LE>(), d8);
+                let s3 = lsx_vsub_b(v[3].hi::<LE>(), d8);
+                let min = lsx_vmin_bu(lsx_vmin_bu(s0, s1), lsx_vmin_bu(s2, s3));
+                movemask_b(lsx_vslt_bu(min, lsx_vreplgr2vr_b(8))) != 0
+            }
+        }
+        #[inline(always)]
+        unsafe fn any_surrogate8(ptr: *const u8) -> bool {
+            // SAFETY: caller guarantees `ptr` is valid for 256 bytes and LSX is enabled.
+            unsafe {
+                let d8 = lsx_vreplgr2vr_b(i32::from(0xD8u8.cast_signed()));
+                let s0 = lsx_vsub_b(<Self as BytesVec<LE>>::load(ptr).hi::<LE>(), d8);
+                let s1 = lsx_vsub_b(<Self as BytesVec<LE>>::load(ptr.add(32)).hi::<LE>(), d8);
+                let s2 = lsx_vsub_b(<Self as BytesVec<LE>>::load(ptr.add(64)).hi::<LE>(), d8);
+                let s3 = lsx_vsub_b(<Self as BytesVec<LE>>::load(ptr.add(96)).hi::<LE>(), d8);
+                let s4 = lsx_vsub_b(<Self as BytesVec<LE>>::load(ptr.add(128)).hi::<LE>(), d8);
+                let s5 = lsx_vsub_b(<Self as BytesVec<LE>>::load(ptr.add(160)).hi::<LE>(), d8);
+                let s6 = lsx_vsub_b(<Self as BytesVec<LE>>::load(ptr.add(192)).hi::<LE>(), d8);
+                let s7 = lsx_vsub_b(<Self as BytesVec<LE>>::load(ptr.add(224)).hi::<LE>(), d8);
+                let m0 = lsx_vmin_bu(lsx_vmin_bu(s0, s1), lsx_vmin_bu(s2, s3));
+                let m1 = lsx_vmin_bu(lsx_vmin_bu(s4, s5), lsx_vmin_bu(s6, s7));
+                movemask_b(lsx_vslt_bu(lsx_vmin_bu(m0, m1), lsx_vreplgr2vr_b(8))) != 0
+            }
+        }
+        #[inline(always)]
+        unsafe fn classify(self) -> (M16x16, M16x16) {
+            // SAFETY: LSX is enabled.
+            unsafe {
+                let fc = lsx_vreplgr2vr_b(i32::from(0xFCu8.cast_signed()));
+                let d8 = lsx_vreplgr2vr_b(i32::from(0xD8u8.cast_signed()));
+                let dc = lsx_vreplgr2vr_b(i32::from(0xDCu8.cast_signed()));
+                let masked = lsx_vand_v(self.hi::<LE>(), fc);
+                (M16x16(lsx_vseq_b(masked, d8)), M16x16(lsx_vseq_b(masked, dc)))
+            }
+        }
+        #[inline(always)]
+        unsafe fn replace(self, mask: M16x16) -> Self {
+            // SAFETY: LSX is enabled.
+            unsafe {
+                let repl = lsx_vreplgr2vr_h(i32::from(repl_ne_u16::<LE>().cast_signed()));
+                let lo_m = lsx_vilvl_b(mask.0, mask.0);
+                let hi_m = lsx_vilvh_b(mask.0, mask.0);
+                Self(lsx_vbitsel_v(self.0, repl, lo_m), lsx_vbitsel_v(self.1, repl, hi_m))
+            }
+        }
+    }
+
+    #[target_feature(enable = "lsx")]
+    pub(super) unsafe fn find_lone<const LE: bool>(
+        ptr: *const u8,
+        unit_len: usize,
+    ) -> Option<usize> {
+        // SAFETY: `#[target_feature(enable = "lsx")]` guarantees LSX.
+        unsafe { find_lone_bytes_simd::<LE, BytesLsx>(ptr, unit_len) }
+    }
+
+    #[target_feature(enable = "lsx")]
+    pub(super) unsafe fn fix<const LE: bool, const IN_PLACE: bool>(
+        src: *const u8,
+        dst: *mut u8,
+        unit_len: usize,
+        start: usize,
+    ) {
+        // SAFETY: `#[target_feature(enable = "lsx")]` guarantees LSX.
+        unsafe { fix_bytes_simd::<LE, BytesLsx, IN_PLACE>(src, dst, unit_len, start) }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch and public entry points
 // ---------------------------------------------------------------------------
@@ -1344,6 +1568,19 @@ fn find_lone_units<const LE: bool>(ptr: *const u8, unit_len: usize) -> Option<us
         if crate::arch::has_sse2() {
             // SAFETY: SSE2 verified above.
             return unsafe { sse2_bytes::find_lone::<LE>(ptr, unit_len) };
+        }
+        #[cfg(all(
+            target_arch = "loongarch64",
+            feature = "loongarch-simd",
+            any(
+                target_feature = "lsx",
+                target_feature = "lasx",
+                all(target_os = "linux", feature = "std")
+            )
+        ))]
+        if crate::arch::loongarch::has_lsx() {
+            // SAFETY: LSX verified above.
+            return unsafe { lsx_bytes::find_lone::<LE>(ptr, unit_len) };
         }
         // SAFETY: `ptr` is valid for `2 * unit_len` bytes.
         unsafe { find_lone_bytes_swar::<LE>(ptr, unit_len) }
@@ -1411,6 +1648,20 @@ unsafe fn fix_units<const LE: bool, const IN_PLACE: bool>(
         if crate::arch::has_sse2() {
             // SAFETY: SSE2 verified above.
             unsafe { sse2_bytes::fix::<LE, IN_PLACE>(src, dst, unit_len, start) };
+            return;
+        }
+        #[cfg(all(
+            target_arch = "loongarch64",
+            feature = "loongarch-simd",
+            any(
+                target_feature = "lsx",
+                target_feature = "lasx",
+                all(target_os = "linux", feature = "std")
+            )
+        ))]
+        if crate::arch::loongarch::has_lsx() {
+            // SAFETY: LSX verified above.
+            unsafe { lsx_bytes::fix::<LE, IN_PLACE>(src, dst, unit_len, start) };
             return;
         }
         // SAFETY: forwarded from the caller.
