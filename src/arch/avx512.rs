@@ -21,7 +21,7 @@ use core::arch::x86_64::{
     _mm512_min_epu8, _mm512_min_epu16, _mm512_movepi8_mask, _mm512_movm_epi8, _mm512_or_si512,
     _mm512_permutex2var_epi8, _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512,
     _mm512_shuffle_epi8, _mm512_srli_epi16, _mm512_storeu_si512, _mm512_sub_epi8, _mm512_sub_epi16,
-    _mm512_subs_epu8, _mm512_ternarylogic_epi64, _mm512_test_epi8_mask, _mm512_xor_si512,
+    _mm512_subs_epu8, _mm512_test_epi8_mask, _mm512_xor_si512,
 };
 
 use crate::{
@@ -640,8 +640,7 @@ unsafe fn avx512_run_general_vbmi(
         prev_f0 = ge_f0;
 
         let must = _mm512_maskz_mov_epi8(must_k, bit_7);
-        // `0x78` = `(A & B) ^ C` where A=`pb1`, B=`b2`, C=`must`.
-        let ve = _mm512_ternarylogic_epi64::<0x78>(pb1, b2, must);
+        let ve = _mm512_xor_si512(_mm512_and_si512(pb1, b2), must);
         error = _mm512_or_si512(error, ve);
     };
 
