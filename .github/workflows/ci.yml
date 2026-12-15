@@ -47,12 +47,14 @@ jobs:
       matrix:
         include:
           - { name: macOS aarch64 (NEON), os: macos-latest, args: "--workspace --all-targets", rustflags: "" }
+          - { name: macOS aarch64 no_std zero-alloc (NEON), os: macos-latest, args: "-p rogue-unit --all-targets --no-default-features", rustflags: "" }
           - { name: Linux aarch64 (NEON), os: ubuntu-24.04-arm, args: "--workspace --all-targets", rustflags: "" }
           - { name: Linux x86-64 (runtime detection), os: ubuntu-latest, args: "--workspace --all-targets", rustflags: "" }
-          - { name: Linux x86-64 no_std (scalar), os: ubuntu-latest, args: "--workspace --all-targets --no-default-features", rustflags: "" }
-          - { name: Linux x86-64 (target-cpu=x86-64-v2), os: ubuntu-latest, args: "--workspace --all-targets --no-default-features", rustflags: "-C target-cpu=x86-64-v2" }
+          - { name: Linux x86-64 no_std zero-alloc (SSE2), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features", rustflags: "" }
+          - { name: Linux x86-64 no_std alloc (SSE2), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features --features alloc", rustflags: "" }
+          - { name: Linux x86-64 (target-cpu=x86-64-v2), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features --features alloc", rustflags: "-C target-cpu=x86-64-v2" }
           # Only lint `rogue-unit` here so `bench/` build scripts are not compiled with AVX-512 on an AVX2 host.
-          - { name: Linux x86-64 (target-cpu=x86-64-v4), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features", rustflags: "-C target-cpu=x86-64-v4" }
+          - { name: Linux x86-64 (target-cpu=x86-64-v4), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features --features alloc", rustflags: "-C target-cpu=x86-64-v4" }
     env:
       RUSTFLAGS: -D warnings ${{ matrix.rustflags }}
     steps:
@@ -106,6 +108,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo test --no-default-features
+      - run: cargo test --no-default-features --features alloc
       # The benchmark harness must at least build, so it never rots.
       - run: cargo bench --workspace --no-run
 
@@ -150,13 +153,14 @@ jobs:
           RUSTFLAGS: -D warnings -C target-cpu=x86-64-v4
         run: |
           cargo test -p rogue-unit --lib --test conformance --no-default-features --target x86_64-unknown-linux-gnu
+          cargo test -p rogue-unit --lib --test conformance --no-default-features --features alloc --target x86_64-unknown-linux-gnu
           if [ "${{ steps.cpu.outputs.native }}" = "true" ]; then
-            cargo test -p rogue-unit --test exhaustive --no-default-features --target x86_64-unknown-linux-gnu
+            cargo test -p rogue-unit --test exhaustive --no-default-features --features alloc --target x86_64-unknown-linux-gnu
           else
             # Under dynamic binary translation, skip the 100M+ brute-force loops while still
             # exercising 40k random differential UTF-8/UTF-16 cases, all UTF-16 boundary
             # sequences, and 1 MiB+ inputs on AVX-512.
-            cargo test -p rogue-unit --test exhaustive --no-default-features --target x86_64-unknown-linux-gnu -- \
+            cargo test -p rogue-unit --test exhaustive --no-default-features --features alloc --target x86_64-unknown-linux-gnu -- \
               --skip utf8_every_sequence_up_to_3_bytes \
               --skip utf8_interesting_4_byte_sequences
           fi
@@ -164,8 +168,8 @@ jobs:
         env:
           RUSTFLAGS: -D warnings -C target-cpu=icelake-server
         run: |
-          cargo test -p rogue-unit --lib --test conformance --no-default-features --target x86_64-unknown-linux-gnu
-          cargo test -p rogue-unit --test exhaustive --no-default-features --target x86_64-unknown-linux-gnu -- \
+          cargo test -p rogue-unit --lib --test conformance --no-default-features --features alloc --target x86_64-unknown-linux-gnu
+          cargo test -p rogue-unit --test exhaustive --no-default-features --features alloc --target x86_64-unknown-linux-gnu -- \
             utf8_random_differential large_inputs
 
   wasm:
@@ -187,12 +191,13 @@ jobs:
           components: clippy
           targets: wasm32-wasip1
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy wasm32 (SIMD128, no_std, scalar)
+      - name: Clippy wasm32 (SIMD128, relaxed-simd, zero-alloc, scalar)
         run: |
           RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo clippy --target wasm32-wasip1 --lib --tests
-          RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo clippy --target wasm32-wasip1 --lib --no-default-features
+          RUSTFLAGS="-D warnings -C target-feature=+simd128,+relaxed-simd" cargo clippy --target wasm32-wasip1 --lib --tests
+          RUSTFLAGS="-D warnings -C target-feature=+simd128,+relaxed-simd" cargo clippy --target wasm32-wasip1 --lib --no-default-features
           RUSTFLAGS="-D warnings" cargo clippy --target wasm32-wasip1 --lib --tests
-      - name: Run wasm32 SIMD128 test suite under Node WASI
+      - name: Run wasm32 SIMD128 and relaxed-simd test suites under Node WASI
         run: |
           cat <<'EOF' > /tmp/run-wasi.mjs
           import { readFile } from 'node:fs/promises';
@@ -206,6 +211,13 @@ jobs:
           RUSTFLAGS="-D warnings -C target-feature=+simd128" \
           CARGO_TARGET_WASM32_WASIP1_RUNNER="node /tmp/run-wasi.mjs" \
           cargo test --target wasm32-wasip1 --lib --tests
+          RUSTFLAGS="-D warnings -C target-feature=+simd128,+relaxed-simd" \
+          CARGO_TARGET_WASM32_WASIP1_RUNNER="node /tmp/run-wasi.mjs" \
+          cargo test --target wasm32-wasip1 --lib --test conformance
+          RUSTFLAGS="-D warnings -C target-feature=+simd128,+relaxed-simd" \
+          CARGO_TARGET_WASM32_WASIP1_RUNNER="node /tmp/run-wasi.mjs" \
+          cargo test --target wasm32-wasip1 --lib --test exhaustive -- \
+            utf8_random_differential utf16_random_differential large_inputs
 
   x86-32:
     name: Linux x86 32-bit (i686 clippy)
@@ -228,6 +240,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --target i686-unknown-linux-gnu --lib --tests
       - run: cargo clippy --target i686-unknown-linux-gnu --lib --no-default-features
+      - run: cargo clippy --target i686-unknown-linux-gnu --lib --no-default-features --features alloc
 
   nightly:
     name: nightly (portable SIMD backend)
@@ -288,6 +301,7 @@ jobs:
           TOKEN: ${{ github.token }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo doc --no-deps -p rogue-unit
+      - run: cargo doc --no-deps -p rogue-unit --no-default-features
 
   msrv:
     name: MSRV (1.89)
@@ -306,6 +320,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89
       - run: cargo check -p rogue-unit
       - run: cargo check -p rogue-unit --no-default-features
+      - run: cargo check -p rogue-unit --no-default-features --features alloc
 
   fuzz:
     name: fuzz (${{ matrix.target }}, 2 min)

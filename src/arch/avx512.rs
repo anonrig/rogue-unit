@@ -24,12 +24,14 @@ use core::arch::x86_64::{
     _mm512_subs_epu8, _mm512_test_epi8_mask, _mm512_xor_si512,
 };
 
+#[cfg(feature = "alloc")]
+use crate::utf8::simd::to_well_formed_streaming;
 use crate::{
     arch::{avx2, sse41},
     utf8::simd::{
         BYTE_1_HIGH, BYTE_1_LOW, BYTE_2_HIGH, BlockKind, CJK_LEAD_TABLE, TOO_LONG, TOO_SHORT,
         TWO_CONTS, Utf8Vector, find_error_block, find_error_non_ascii, locate_error_simd,
-        run_general_inline, to_well_formed_streaming,
+        run_general_inline,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -60,6 +62,7 @@ impl Utf8Vector for U8x64 {
         // SAFETY: see above.
         Self(unsafe { _mm512_loadu_si512(ptr.cast::<__m512i>()) })
     }
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     unsafe fn store(self, ptr: *mut u8) {
         // SAFETY: see above.
@@ -698,7 +701,7 @@ unsafe fn avx512_run_general(
 /// Native 32-bit AVX-512 opmask (`__mmask32`): bit `j` corresponds to UTF-16 lane `j`.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct M16x32(__mmask32);
+pub(crate) struct M16x32(pub(crate) __mmask32);
 
 impl Utf16Mask for M16x32 {
     #[inline(always)]
@@ -862,6 +865,7 @@ pub(crate) unsafe fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf
 ///
 /// # Safety
 /// The CPU must support AVX-512F and AVX-512BW.
+#[cfg(feature = "alloc")]
 #[target_feature(enable = "avx512f,avx512bw")]
 #[cold]
 #[inline(never)]

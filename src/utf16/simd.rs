@@ -549,7 +549,7 @@ unsafe fn fix_paired_block<V: Utf16Vector, const IN_PLACE: bool>(
 }
 
 /// Run up to `PAIRED_RUN` blocks in `Paired` mode, escalating to a branchless `Broken`
-/// loop (when `!IN_PLACE`) if two consecutive blocks are densely broken.
+/// loop if two consecutive blocks are densely broken.
 #[inline(always)]
 unsafe fn run_surrogate_blocks<V: Utf16Vector, const IN_PLACE: bool>(
     buf: FixBuf,
@@ -561,9 +561,10 @@ unsafe fn run_surrogate_blocks<V: Utf16Vector, const IN_PLACE: bool>(
     let block = 4 * V::LANES;
     // SAFETY: forwarded from the caller.
     unsafe {
-        if !IN_PLACE && *broken_streak >= 2 {
+        if *broken_streak >= 2 {
             // Dedicated branchless loop for dense lone surrogates: no horizontal reduction
-            // until the last block of the run.
+            // until the last block of the run. Sound both out-of-place and in-place because
+            // replacing a lone surrogate with U+FFFD never changes neighbor classification.
             let mut cur = first;
             let mut left = BROKEN_RUN;
             loop {
@@ -589,7 +590,7 @@ unsafe fn run_surrogate_blocks<V: Utf16Vector, const IN_PLACE: bool>(
         let run_end = *i + (PAIRED_RUN - 1) * block;
         while *i < run_end && *i + block <= buf.len {
             let cur = load4::<V>(buf.src.add(*i));
-            if !IN_PLACE && *broken_streak >= 2 {
+            if *broken_streak >= 2 {
                 let mut block_vecs = cur;
                 let mut left = BROKEN_RUN;
                 loop {

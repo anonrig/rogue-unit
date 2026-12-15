@@ -7,6 +7,7 @@
 mod common;
 
 use common::{check_utf8, check_utf16};
+#[cfg(feature = "alloc")]
 use std::borrow::Cow;
 
 /// Surround `case` with `pre` and `post` filler units of `fill`.
@@ -114,11 +115,15 @@ fn wpt_textdecoder_eof() {
         (&[0xF0, 0x8F, 0x92], "\u{FFFD}\u{FFFD}\u{FFFD}"),
     ];
     for &(input, expected) in cases {
-        assert_eq!(rogue_unit::utf8::to_well_formed(input), expected, "{input:02X?}");
-        // With a valid prefix and suffix, which must be kept as is.
-        let mut long = "x".repeat(100).into_bytes();
-        long.extend_from_slice(input);
-        assert_eq!(rogue_unit::utf8::to_well_formed(&long), "x".repeat(100) + expected);
+        #[cfg(feature = "alloc")]
+        {
+            assert_eq!(rogue_unit::utf8::to_well_formed(input), expected, "{input:02X?}");
+            // With a valid prefix and suffix, which must be kept as is.
+            let mut long = "x".repeat(100).into_bytes();
+            long.extend_from_slice(input);
+            assert_eq!(rogue_unit::utf8::to_well_formed(&long), "x".repeat(100) + expected);
+        }
+        let _ = expected;
         utf8_at_every_offset(input);
     }
 }
@@ -136,7 +141,11 @@ fn wpt_textdecoder_utf16_surrogates() {
     ];
     for &(input, expected, name) in cases {
         assert!(!rogue_unit::utf16::is_well_formed(input), "fatal: {name}");
+        #[cfg(feature = "alloc")]
         assert_eq!(*rogue_unit::utf16::to_well_formed(input), *expected, "{name}");
+        let mut out = vec![0; input.len()];
+        rogue_unit::utf16::to_well_formed_into(input, &mut out);
+        assert_eq!(out, expected, "{name}");
         utf16_at_every_offset(input);
     }
 }
@@ -166,7 +175,10 @@ fn wpt_usvstring_surrogates() {
         (&[0xD834, 0xDD1E], &[0xF0, 0x9D, 0x84, 0x9E], "properly encoded MUSICAL SYMBOL G CLEF"),
     ];
     for &(input, expected_utf8, name) in cases {
-        let well_formed = rogue_unit::utf16::to_well_formed(input);
+        let mut well_formed = vec![0; input.len()];
+        rogue_unit::utf16::to_well_formed_into(input, &mut well_formed);
+        #[cfg(feature = "alloc")]
+        assert_eq!(*rogue_unit::utf16::to_well_formed(input), well_formed, "{name}");
         let utf8 = String::from_utf16(&well_formed).expect("toWellFormed output must be valid");
         assert_eq!(utf8.as_bytes(), expected_utf8, "{name}");
         assert!(rogue_unit::utf8::is_valid(expected_utf8));
@@ -199,8 +211,11 @@ fn utf8_valid_boundaries() {
         let mut buf = [0; 4];
         let bytes = c.encode_utf8(&mut buf).as_bytes();
         assert!(rogue_unit::utf8::is_valid(bytes), "U+{:04X}", c as u32);
-        let s = rogue_unit::utf8::to_well_formed(bytes);
-        assert!(matches!(s, Cow::Borrowed(b) if b.as_ptr() == bytes.as_ptr()));
+        #[cfg(feature = "alloc")]
+        {
+            let s = rogue_unit::utf8::to_well_formed(bytes);
+            assert!(matches!(s, Cow::Borrowed(b) if b.as_ptr() == bytes.as_ptr()));
+        }
         utf8_at_every_offset(bytes);
     }
 }
@@ -258,10 +273,82 @@ fn test262_to_well_formed() {
         (vec![], vec![]),
     ];
     for (input, expected) in cases {
-        let well_formed = rogue_unit::utf16::to_well_formed(&input);
-        assert_eq!(*well_formed, *expected, "toWellFormed({input:04X?})");
         assert_eq!(rogue_unit::utf16::is_well_formed(&input), input == expected);
-        assert_eq!(matches!(well_formed, Cow::Borrowed(_)), input == expected, "zero-copy");
+        let mut out = vec![0; input.len()];
+        rogue_unit::utf16::to_well_formed_into(&input, &mut out);
+        assert_eq!(out, expected, "toWellFormed({input:04X?})");
+        #[cfg(feature = "alloc")]
+        {
+            let well_formed = rogue_unit::utf16::to_well_formed(&input);
+            assert_eq!(*well_formed, *expected, "toWellFormed({input:04X?})");
+            assert_eq!(matches!(well_formed, Cow::Borrowed(_)), input == expected, "zero-copy");
+        }
         utf16_at_every_offset(&input);
+    }
+}
+
+/// UTF-16LE and UTF-16BE byte-slice edge cases: odd lengths, unaligned addresses, and
+/// non-native byte order across SIMD block boundaries.
+#[test]
+fn utf16_bytes_odd_and_unaligned() {
+    // Odd lengths are always ill-formed with the trailing byte reported if the prefix is valid.
+    for len in [1usize, 3, 5, 31, 33, 129, 257] {
+        let valid_ascii = vec![0x61u8; len];
+        assert!(!rogue_unit::utf16::is_well_formed_le_bytes(&valid_ascii));
+        assert!(!rogue_unit::utf16::is_well_formed_be_bytes(&valid_ascii));
+        assert_eq!(rogue_unit::utf16::first_lone_surrogate_le_bytes(&valid_ascii), Some(len - 1));
+        assert_eq!(rogue_unit::utf16::first_lone_surrogate_be_bytes(&valid_ascii), Some(len - 1));
+    }
+
+    // A lone surrogate before an odd trailing byte must report the lone surrogate first.
+    let le_lone_then_odd = [0x61, 0x00, 0x00, 0xD8, 0x62];
+    assert_eq!(rogue_unit::utf16::first_lone_surrogate_le_bytes(&le_lone_then_odd), Some(2));
+    let be_lone_then_odd = [0x00, 0x61, 0xD8, 0x00, 0x62];
+    assert_eq!(rogue_unit::utf16::first_lone_surrogate_be_bytes(&be_lone_then_odd), Some(2));
+
+    // Aligned and misaligned valid/invalid UTF-16LE & UTF-16BE buffers spanning > 512 bytes.
+    let text = "Hello — 世界 — 😀🎉🚀 — Zürich\n".repeat(40);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut le = Vec::with_capacity(units.len() * 2 + 1);
+    let mut be = Vec::with_capacity(units.len() * 2 + 1);
+    le.push(0xFF);
+    be.push(0xFF);
+    for &u in &units {
+        le.extend_from_slice(&u.to_le_bytes());
+        be.extend_from_slice(&u.to_be_bytes());
+    }
+    assert!(rogue_unit::utf16::is_well_formed_le_bytes(&le[1..]));
+    assert!(rogue_unit::utf16::is_well_formed_be_bytes(&be[1..]));
+    // Aligned slices too.
+    let le_aligned: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let be_aligned: Vec<u8> = units.iter().flat_map(|u| u.to_be_bytes()).collect();
+    assert!(rogue_unit::utf16::is_well_formed_le_bytes(&le_aligned));
+    assert!(rogue_unit::utf16::is_well_formed_be_bytes(&be_aligned));
+    // Injecting a lone surrogate at every boundary in pure BMP + paired-emoji text reports
+    // the exact byte offset (using a BMP filler around `unit_pos` so we don't split a pair).
+    let bmp_units: Vec<u16> =
+        "Hello — 世界 — Zürich — 0123456789\n".repeat(40).encode_utf16().collect();
+    let bmp_le: Vec<u8> = bmp_units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let bmp_be: Vec<u8> = bmp_units.iter().flat_map(|u| u.to_be_bytes()).collect();
+    for unit_pos in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, bmp_units.len() - 1] {
+        let mut le_bad = bmp_le.clone();
+        le_bad[unit_pos * 2] = 0x00;
+        le_bad[unit_pos * 2 + 1] = 0xD8;
+        assert_eq!(
+            rogue_unit::utf16::first_lone_surrogate_le_bytes(&le_bad),
+            Some(unit_pos * 2),
+            "LE lone at unit {unit_pos}"
+        );
+        let mut be_bad = bmp_be.clone();
+        be_bad[unit_pos * 2] = 0xD8;
+        be_bad[unit_pos * 2 + 1] = 0x00;
+        assert_eq!(
+            rogue_unit::utf16::first_lone_surrogate_be_bytes(&be_bad),
+            Some(unit_pos * 2),
+            "BE lone at unit {unit_pos}"
+        );
+        assert!(rogue_unit::utf16::to_well_formed_be_bytes_in_place(&mut be_bad));
+        assert!(rogue_unit::utf16::is_well_formed_be_bytes(&be_bad));
+        assert_eq!(&be_bad[unit_pos * 2..unit_pos * 2 + 2], &[0xFF, 0xFD]);
     }
 }

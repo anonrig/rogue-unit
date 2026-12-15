@@ -8,7 +8,7 @@ that cannot be represented in any Unicode encoding. This crate finds and replace
 Fast UTF-8 and UTF-16 validation, and JavaScript's
 [`String.prototype.toWellFormed`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/toWellFormed),
 in Rust. SIMD on every function, zero-copy whenever the input is already well-formed,
-`no_std`.
+`no_std` (with optional `alloc` — disable default features for a zero-allocator build).
 
 ```rust
 use std::borrow::Cow;
@@ -28,6 +28,12 @@ assert_eq!(*rogue_unit::utf16::to_well_formed(&lone), [0x61, 0xFFFD, 0x62]); // 
 assert!(matches!(rogue_unit::utf16::to_well_formed(&[0x61]), Cow::Borrowed(_)));
 let mut buf = lone;
 rogue_unit::utf16::to_well_formed_in_place(&mut buf);              // no allocation
+
+// UTF-16LE / UTF-16BE byte slices (zero pre-swap, unaligned-safe)
+assert!(rogue_unit::utf16::is_well_formed_be_bytes(&[0xD8, 0x3D, 0xDE, 0x00]));
+let mut be = [0x00, 0x61, 0xD8, 0x00];
+rogue_unit::utf16::to_well_formed_be_bytes_in_place(&mut be);
+assert_eq!(be, [0x00, 0x61, 0xFF, 0xFD]);
 ```
 
 <!-- RESULTS:BEGIN -->
@@ -332,20 +338,28 @@ longer inputs escalate adaptively through three levels:
 
 On NEON, both validation and replacement use plain `ldp` / `stp` (`vld1q_u16` /
 `vst1q_u16`) to load and store 16 code units at a time, extracting all 16 high bytes with
-a single `uzp2.16b` so every surrogate test runs at 16 code units per 16-byte instruction
-without `vld2`/`vst2` overhead. `to_well_formed` returns `Cow::Borrowed` for well-formed
-input, or `memcpy`s the clean prefix and runs the kernel only from the first lone
-surrogate onward.
+a single `uzp2.16b` (`uzp1.16b` on big-endian) so every surrogate test runs at 16 code
+units per 16-byte instruction without `vld2`/`vst2` overhead. `to_well_formed` returns
+`Cow::Borrowed` for well-formed input, or `memcpy`s the clean prefix and runs the kernel
+only from the first lone surrogate onward.
+
+Raw UTF-16LE and UTF-16BE byte slices (`is_well_formed_{le,be}_bytes`,
+`first_lone_surrogate_{le,be}_bytes`, `to_well_formed_{le,be}_bytes{,_in_place,_into}`)
+delegate straight to the native `&[u16]` kernels when endianness and 2-byte alignment
+match, and otherwise run zero-swap unaligned SIMD kernels on NEON (`vuzp2q_u8`/`vuzp1q_u8`),
+AVX-512, AVX2, SSE2, and WebAssembly SIMD128 (or endian-parametric zero-swap `u64` SWAR on
+other targets), testing `(lane & 0x00F8) == 0x00D8` directly on non-native byte order.
 
 ### Dispatch and backends
 
 | Backend | Target | Selected |
 |---|---|---|
-| NEON | AArch64 (AWS Graviton, Ampere, Nvidia Grace, Apple Silicon, Linux/Windows on ARM) | at compile time (NEON is baseline) |
+| NEON | AArch64, little- and big-endian (AWS Graviton, Ampere, Nvidia Grace, Apple Silicon, Linux/Windows on ARM) | at compile time (NEON is baseline) |
 | AVX-512 | x86-64 with AVX-512F + AVX-512BW (plus automatic AVX-512 VBMI acceleration on Ice Lake / Sapphire Rapids / Granite Rapids and AMD EPYC Zen 4 / Zen 5) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | AVX2 | x86 / x86-64 (`x86-64-v3`: Intel Haswell+, AMD EPYC Zen 1–3) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SSE4.1 | x86 / x86-64 (`x86-64-v2`: older Xeons, Intel Atoms, AVX-masked VMs) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
-| SIMD128 | WebAssembly (`wasm32`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` |
+| SSE2 | x86 / x86-64 baseline (every x86-64 CPU, even in `no_std` without `-C target-cpu=…`) | fallback when AVX-512/AVX2/SSE4.1 aren't available; full SIMD UTF-16 + ASCII-accelerated UTF-8 |
+| SIMD128 | WebAssembly (`wasm32`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` (plus optional `+relaxed-simd` for `i8x16_relaxed_swizzle` / `i16x8_relaxed_laneselect`) |
 | `core::simd` | any target (`powerpc64`/`powerpc64le`, `s390x`, `loongarch64`, `riscv64`, etc.), nightly only | `portable-simd` feature, on targets without the above |
 | scalar | everything else | fallback; UTF-16 uses endian-independent SWAR (4 units per `u64`) |
 
@@ -394,10 +408,13 @@ cannot be inlined.
 
 ## Limitations
 
-- **SIMD backends:** NEON on little-endian AArch64, AVX-512 (`avx512f` + `avx512bw`),
-  AVX2 and SSE4.1 on x86/x86-64, and SIMD128 on `wasm32`.
-  - **x86/x86-64 without SSE4.1** (pre-2008 CPUs, or `no_std` builds without
-    `-C target-cpu=…`) uses the scalar fallback.
+- **SIMD backends:** NEON on AArch64 (little- and big-endian), AVX-512 (`avx512f` +
+  `avx512bw`, plus VBMI), AVX2, SSE4.1 and baseline SSE2 on x86/x86-64, and SIMD128
+  (with optional `relaxed-simd`) on `wasm32`.
+  - **x86-64 baseline SSE2** (pre-2008 CPUs, or `no_std` builds without `-C target-cpu=…`)
+    runs full 128-bit SIMD for UTF-16 and ASCII-skipping SIMD for UTF-8, delegating
+    non-ASCII UTF-8 tails to `core::str::from_utf8` (SSSE3 `pshufb` starts at SSE4.1 /
+    `x86-64-v2`). Only pre-SSE2 32-bit x86 falls back to scalar.
   - **AArch64:** SVE/SVE2 isn't used (Rust `core::arch` has no stable SVE intrinsics yet).
   - **PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), LoongArch (`loongarch64`) and
     RISC-V (`riscv64`):** their `core::arch` SIMD intrinsics are still unstable in Rust.
@@ -405,10 +422,11 @@ cannot be inlined.
     `--features portable-simd` vectorizes them through LLVM (`core::simd`).
 - **Performance is tuned and measured on Apple Silicon only.** Every number in this README
   is from an Apple M5 Max.
-  - The x86-64 (AVX-512, AVX2, SSE4.1) and WebAssembly SIMD128 backends are *correct*: the
-    full conformance, exhaustive and differential test suite runs on every one of them in
-    CI (real x86-64 Linux hardware for SSE4.1/AVX2, native or Intel SDE `-icx` for AVX-512
-    + VBMI, and Node.js WASI for `wasm32` SIMD128).
+  - The x86-64 (AVX-512, AVX2, SSE4.1, SSE2) and WebAssembly SIMD128 / `relaxed-simd`
+    backends are *correct*: the full conformance, exhaustive and differential test suite
+    runs on every one of them in CI (real x86-64 Linux hardware for SSE2/SSE4.1/AVX2,
+    native or Intel SDE `-icx` for AVX-512 + VBMI, and Node.js WASI for `wasm32` SIMD128
+    and `relaxed-simd`).
   - They have not yet been benchmarked or micro-tuned on native Xeon/EPYC/Graviton server
     silicon; Rosetta timings say nothing about native x86 performance, so none are reported.
 - **The `core::simd` backend needs nightly Rust.** `std::simd` is unstable, and its API
@@ -417,17 +435,16 @@ cannot be inlined.
     PowerPC AltiVec/VSX, IBM Z z/Vector, LoongArch LSX, RISC-V RVV via LLVM).
   - It uses 16-bit lanes rather than NEON's high-byte `uzp2` packing.
     See [the backend comparison](#backends-compared) for what that costs.
-- **Big-endian targets use the scalar code on stable** (or `portable-simd` on nightly). It
-  is correct there (CI runs the tests on big-endian PowerPC under QEMU).
-- **UTF-16 means native-endian `&[u16]`.** That is what JavaScript engines, Java, Windows
-  and `str::encode_utf16` use. There is no UTF-16LE/BE *byte* API: byte-swap first if your
-  data is in the non-native order. (simdutf has both.)
+- **Non-AArch64 big-endian targets use the scalar/SWAR code on stable** (or `portable-simd`
+  on nightly). Big-endian AArch64 (`aarch64_be`) uses NEON. CI runs the full test suite on
+  big-endian PowerPC under QEMU.
 - **No streaming UTF-8 validation.** Each call validates one complete slice. A sequence
   split across two buffers (`TextDecoder`'s `stream: true`) needs the caller to carry the
   incomplete tail over. `Utf8Error::error_len() == None` tells you exactly when that
   happens.
-- **No transcoding.** UTF-8 ↔ UTF-16 conversion is out of scope. `utf8::to_well_formed`
-  (lossy decoding) is the only UTF-8 function that allocates, and only for invalid input.
+- **No transcoding.** UTF-8 ↔ UTF-16 conversion is out of scope. Allocating APIs
+  (`utf8::to_well_formed`, `utf16::to_well_formed{,_le_bytes,_be_bytes}`) are gated behind
+  the `alloc` feature and only allocate for invalid input.
 - **Very short inputs:** UTF-16 strings shorter than 8 code units use the scalar SWAR code.
   Short non-ASCII UTF-8 (under one SIMD vector) uses branchless stack padding (or a single
   masked load on AVX-512) rather than a heap or `memcpy` call.
@@ -456,18 +473,20 @@ cd fuzz && cargo +nightly fuzz run utf8      # or utf16
 
 | platform | backend | tested in CI |
 |---|---|---|
-| macOS on Apple Silicon | NEON | tests, clippy, nightly, benchmark build |
-| Linux on AArch64 (AWS Graviton, Ampere, Nvidia Grace, etc.) | NEON | tests, clippy, benchmark build |
+| macOS on Apple Silicon | NEON | tests (`std`, zero-alloc, `alloc`), clippy, nightly, benchmark build |
+| Linux on AArch64 (AWS Graviton, Ampere, Nvidia Grace, `aarch64_be`, etc.) | NEON | tests, clippy, benchmark build |
 | Linux on x86-64 with AVX-512 (`x86-64-v4` + VBMI: Xeon Skylake-X / Ice Lake+, EPYC Zen 4+) | AVX-512F + AVX-512BW (+ VBMI), detected at run time or enabled at compile time | tests (native or Intel SDE `-icx`), clippy |
 | Linux on x86-64 with AVX2 (`x86-64-v3`: Haswell+, Zen 1–3) | AVX2, detected at run time or enabled at compile time | tests, clippy, nightly, benchmark build, fuzzing |
 | Linux on x86-64 with SSE4.1 (`x86-64-v2`) | SSE4.1, detected at run time or enabled at compile time | tests, clippy, fuzzing |
-| Linux on x86 32-bit (`i686`) | AVX2 / SSE4.1, detected at run time or enabled at compile time | clippy |
-| WebAssembly (`wasm32` / WASI) | SIMD128 (`-C target-feature=+simd128`) or scalar | tests under Node.js WASI, clippy |
+| Linux on x86-64 baseline / `no_std` (no `-C target-cpu`) | SSE2 (full SIMD UTF-16 + ASCII-accelerated UTF-8) | tests (zero-alloc + `alloc`), clippy |
+| Linux on x86 32-bit (`i686`) | AVX2 / SSE4.1 / SSE2, detected at run time or enabled at compile time | clippy |
+| WebAssembly (`wasm32` / WASI) | SIMD128 (`+simd128`, plus optional `+relaxed-simd`) or scalar | tests under Node.js WASI, clippy |
 | PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), LoongArch (`loongarch64`), RISC-V (`riscv64`) | scalar/SWAR on stable, `core::simd` on nightly (`portable-simd`) | big-endian PowerPC tests under QEMU |
 
-The library has no OS-specific code: it needs only `core` and `alloc`, plus `std` for
-run-time CPU detection on x86 / x86-64. Windows and other operating systems use the same
-backends but are not tested in CI.
+The library has no OS-specific code: disabling default features requires only `core` (no
+allocator needed for validation, in-place, and buffer-target APIs). Enable `alloc` for
+`Cow`/`String`/`Vec` APIs, or `std` (default) for run-time CPU detection on x86 / x86-64.
+Windows and other operating systems use the same backends but are not tested in CI.
 
 To test the Linux builds from a Mac, run the same commands in a container (Docker or
 OrbStack; `--platform linux/amd64` for x86-64), with a separate target directory:
@@ -484,12 +503,15 @@ RUSTFLAGS="-C target-feature=+avx2" cargo test --target x86_64-apple-darwin
 ```
 
 CI (`.github/workflows/ci.yml`) runs rustfmt; clippy with `-D warnings` on macOS
-AArch64, Linux AArch64, Linux x86-64 (runtime detection, `no_std`, `x86-64-v2` and
-`x86-64-v4`), Linux x86 (`i686`), and WebAssembly (`wasm32-wasip1`); tests on macOS
-AArch64, Linux AArch64, Linux x86-64 (run-time detection, `x86-64-v2`, `haswell`, and
-`x86-64-v4` natively or under Intel SDE), and WebAssembly SIMD128 under Node.js WASI; the portable backend
-on nightly; the scalar path on big-endian PowerPC under QEMU; MSRV (1.89); docs; and both
-fuzz targets.
+AArch64 (`std` and zero-alloc `no_std`), Linux AArch64, Linux x86-64 (runtime detection,
+zero-alloc SSE2 `no_std`, `alloc` SSE2 `no_std`, `x86-64-v2` and `x86-64-v4`), Linux x86
+(`i686`), and WebAssembly (`wasm32-wasip1` with `+simd128`, `+simd128,+relaxed-simd`,
+zero-alloc, and scalar); tests (`std`, zero-alloc `no_std`, and `alloc` `no_std`) on macOS
+AArch64, Linux AArch64, Linux x86-64 (run-time detection / SSE2, `x86-64-v2`, `haswell`,
+and `x86-64-v4` / `icelake-server` natively or under Intel SDE), and WebAssembly SIMD128 +
+`relaxed-simd` under Node.js WASI; the portable backend on nightly; the scalar path on
+big-endian PowerPC under QEMU; MSRV (1.89); docs (`std` and zero-alloc); and both fuzz
+targets.
 
 ## License
 

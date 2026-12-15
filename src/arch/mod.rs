@@ -2,11 +2,12 @@
 //!
 //! | Backend   | Used on                                                                          |
 //! |-----------|----------------------------------------------------------------------------------|
-//! | `neon`    | little-endian AArch64 (always: NEON is part of the baseline)                     |
-//! | `avx512`  | x86-64 with AVX-512F + AVX-512BW, chosen at compile time or detected at run time |
+//! | `neon`    | AArch64 (little- and big-endian; always: NEON is part of the baseline)           |
+//! | `avx512`  | x86-64 with AVX-512F + AVX-512BW (+ VBMI), compile-time or run-time detected     |
 //! | `avx2`    | x86 / x86-64 with AVX2, chosen at compile time or detected at run time           |
 //! | `sse41`   | x86 / x86-64 with SSE4.1, chosen at compile time or detected at run time         |
-//! | `wasm`    | `wasm32` compiled with `-C target-feature=+simd128`                              |
+//! | `sse2`    | x86 / x86-64 baseline SSE2 (always available on x86-64, even in `no_std`)        |
+//! | `wasm`    | `wasm32` compiled with `-C target-feature=+simd128` (and optional `+relaxed-simd`)|
 //! | `portable`| other targets (`powerpc64`, `s390x`, `loongarch64`, `riscv64`, etc.) with `portable-simd` |
 //! | scalar    | everything else                                                                  |
 //!
@@ -29,10 +30,15 @@ pub(crate) mod avx2;
     any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
 ))]
 pub(crate) mod avx512;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon;
 #[cfg(feature = "portable-simd")]
 pub(crate) mod portable;
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(target_feature = "sse2", feature = "std")
+))]
+pub(crate) mod sse2;
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     any(
@@ -54,13 +60,15 @@ use crate::{utf8, utf16};
 pub enum Backend {
     /// AArch64 NEON.
     Neon,
-    /// x86-64 AVX-512 (AVX-512F + AVX-512BW).
+    /// x86-64 AVX-512 (AVX-512F + AVX-512BW, with optional AVX-512 VBMI acceleration).
     Avx512,
     /// x86 / x86-64 AVX2.
     Avx2,
     /// x86 / x86-64 SSE4.1 (includes SSSE3).
     Sse41,
-    /// WebAssembly SIMD128 (`wasm32`).
+    /// x86 / x86-64 baseline SSE2 (full SIMD UTF-16 + ASCII-accelerated UTF-8).
+    Sse2,
+    /// WebAssembly SIMD128 (`wasm32`, with optional `relaxed-simd`).
     WasmSimd128,
     /// The nightly `core::simd` API.
     Portable,
@@ -71,7 +79,7 @@ pub enum Backend {
 /// The implementation the public functions use on this machine.
 #[must_use]
 pub fn backend() -> Backend {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     return Backend::Neon;
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -108,6 +116,13 @@ pub fn backend() -> Backend {
         ))]
         if has_sse41() {
             return Backend::Sse41;
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "sse2", feature = "std")
+        ))]
+        if has_sse2() {
+            return Backend::Sse2;
         }
         #[cfg(feature = "portable-simd")]
         return Backend::Portable;
@@ -177,10 +192,27 @@ pub(crate) fn has_sse41() -> bool {
     }
 }
 
+/// `true` if SSE2 can be used. Compile-time `true` on every x86-64 target.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(target_feature = "sse2", feature = "std")
+))]
+#[inline(always)]
+pub(crate) fn has_sse2() -> bool {
+    #[cfg(target_feature = "sse2")]
+    {
+        true
+    }
+    #[cfg(not(target_feature = "sse2"))]
+    {
+        std::is_x86_feature_detected!("sse2")
+    }
+}
+
 /// Calls `$name` on the best available backend.
 macro_rules! call_best {
     ($name:ident $(::<$($c:ident),*>)? ($($arg:ident),*), scalar = $scalar:path) => {{
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         return neon::$name $(::<$($c),*>)? ($($arg),*);
 
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -218,6 +250,13 @@ macro_rules! call_best {
             if has_sse41() {
                 return sse41::$name $(::<$($c),*>)? ($($arg),*);
             }
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                any(target_feature = "sse2", feature = "std")
+            ))]
+            if has_sse2() {
+                return sse2::$name $(::<$($c),*>)? ($($arg),*);
+            }
             #[cfg(feature = "portable-simd")]
             return portable::$name $(::<$($c),*>)? ($($arg),*);
             #[allow(unreachable_code)]
@@ -248,6 +287,7 @@ pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> utf8::Utf8Error {
 }
 
 /// See [`utf8::simd::to_well_formed_streaming`].
+#[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
 pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {
@@ -287,7 +327,7 @@ pub(crate) unsafe fn utf16_fix<const IN_PLACE: bool>(
     unsafe { call_best!(utf16_fix::<IN_PLACE>(src, dst, len, start), scalar = utf16::scalar::fix) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
 
@@ -302,6 +342,7 @@ mod tests {
             Backend::Avx512 => "avx512",
             Backend::Avx2 => "avx2",
             Backend::Sse41 => "sse4.1",
+            Backend::Sse2 => "sse2",
             Backend::WasmSimd128 => "wasm-simd128",
             Backend::Portable => "portable",
             Backend::Scalar => "scalar",
@@ -311,7 +352,7 @@ mod tests {
             "backend() = {active:?} ({active_name}) not in __private::available()"
         );
 
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         assert_eq!(active, Backend::Neon);
 
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -343,5 +384,13 @@ mod tests {
             not(feature = "std")
         ))]
         assert_eq!(active, Backend::Sse41);
+
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2",
+            not(target_feature = "sse4.1"),
+            not(feature = "std")
+        ))]
+        assert_eq!(active, Backend::Sse2);
     }
 }
