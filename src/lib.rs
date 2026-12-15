@@ -12,11 +12,12 @@
 //!   [into a buffer](utf16::to_well_formed_into), plus UTF-16LE/BE byte variants.
 //!
 //! Every function uses SIMD: NEON on AArch64 (little- and big-endian: AWS Graviton, Ampere,
-//! Nvidia Grace, Apple Silicon), AVX-512 (+ VBMI) / AVX2 / SSE4.1 / baseline SSE2 on x86 and
-//! x86-64 (detected at run time with the default `std` feature, or chosen at compile time),
-//! WebAssembly SIMD128 (+ optional `relaxed-simd`) on `wasm32`, and the nightly `core::simd`
-//! API elsewhere (`powerpc64`, `s390x`, `loongarch64`, `riscv64`, etc.) with the
-//! `portable-simd` feature. There is an endian-independent scalar/SWAR fallback.
+//! Nvidia Grace, Apple Silicon), AVX-512 (+ VBMI) / AVX2 / SSE4.1 / SSSE3 / baseline SSE2 on
+//! x86 and x86-64 (detected at run time with the default `std` feature, or chosen at compile
+//! time), RISC-V 64-bit Vector Extension 1.0 (RVV, vector-length agnostic), `loongarch64` LSX
+//! (`loongarch-simd`, Rust 1.101+), WebAssembly SIMD128 (+ optional `relaxed-simd`) on
+//! `wasm32`/`wasm64`, and the nightly `core::simd` API elsewhere (`powerpc64`, `s390x`, etc.)
+//! with the `portable-simd` feature. There is an endian-independent scalar/SWAR fallback.
 //!
 //! The crate is `no_std`; disable default features (without `alloc`) for a zero-allocator
 //! build exposing all validation, in-place, and buffer-target APIs.
@@ -153,6 +154,27 @@ pub mod __private {
         crate::arch::sse41::utf16_fix::<true>
     );
 
+    /// The SSSE3 backend. Only call its functions on CPUs with SSSE3; `available` checks.
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        any(
+            target_feature = "ssse3",
+            target_feature = "sse4.1",
+            target_feature = "avx2",
+            all(target_feature = "avx512f", target_feature = "avx512bw"),
+            feature = "std"
+        )
+    ))]
+    pub const SSSE3: Backend = backend!(
+        "ssse3",
+        // SAFETY: only used when `has_ssse3()`; see `available`.
+        |b| unsafe { crate::arch::ssse3::utf8_find_error_block(b) },
+        // SAFETY: as above.
+        |s| unsafe { crate::arch::ssse3::utf16_find_lone(s) },
+        crate::arch::ssse3::utf16_fix::<false>,
+        crate::arch::ssse3::utf16_fix::<true>
+    );
+
     /// The SSE2 backend. Only call its functions on CPUs with SSE2; `available` checks.
     #[cfg(all(
         any(target_arch = "x86", target_arch = "x86_64"),
@@ -166,6 +188,39 @@ pub mod __private {
         |s| unsafe { crate::arch::sse2::utf16_find_lone(s) },
         crate::arch::sse2::utf16_fix::<false>,
         crate::arch::sse2::utf16_fix::<true>
+    );
+
+    /// The RISC-V 64-bit Vector Extension 1.0 (RVV) backend. Only call on CPUs with `V`;
+    /// `available` checks.
+    #[cfg(all(
+        target_arch = "riscv64",
+        any(target_feature = "v", all(target_os = "linux", feature = "std"))
+    ))]
+    pub const RVV: Backend = backend!(
+        "rvv",
+        // SAFETY: only used when `has_rvv()`; see `available`.
+        |b| unsafe { crate::arch::rvv::utf8_find_error_block(b) },
+        // SAFETY: as above.
+        |s| unsafe { crate::arch::rvv::utf16_find_lone(s) },
+        crate::arch::rvv::utf16_fix::<false>,
+        crate::arch::rvv::utf16_fix::<true>
+    );
+
+    /// The `loongarch64` LSX (128-bit SIMD) backend. Only call on CPUs with LSX; `available`
+    /// checks.
+    #[cfg(all(
+        target_arch = "loongarch64",
+        feature = "loongarch-simd",
+        any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+    ))]
+    pub const LSX: Backend = backend!(
+        "lsx",
+        // SAFETY: only used when `has_lsx()`; see `available`.
+        |b| unsafe { crate::arch::loongarch::utf8_find_error_block(b) },
+        // SAFETY: as above.
+        |s| unsafe { crate::arch::loongarch::utf16_find_lone(s) },
+        crate::arch::loongarch::utf16_fix::<false>,
+        crate::arch::loongarch::utf16_fix::<true>
     );
 
     /// The WebAssembly SIMD128 backend.
@@ -231,10 +286,38 @@ pub mod __private {
         }
         #[cfg(all(
             any(target_arch = "x86", target_arch = "x86_64"),
+            any(
+                target_feature = "ssse3",
+                target_feature = "sse4.1",
+                target_feature = "avx2",
+                all(target_feature = "avx512f", target_feature = "avx512bw"),
+                feature = "std"
+            )
+        ))]
+        if crate::arch::has_ssse3() {
+            backends.push(&SSSE3);
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
             any(target_feature = "sse2", feature = "std")
         ))]
         if crate::arch::has_sse2() {
             backends.push(&SSE2);
+        }
+        #[cfg(all(
+            target_arch = "riscv64",
+            any(target_feature = "v", all(target_os = "linux", feature = "std"))
+        ))]
+        if crate::arch::rvv::has_rvv() {
+            backends.push(&RVV);
+        }
+        #[cfg(all(
+            target_arch = "loongarch64",
+            feature = "loongarch-simd",
+            any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+        ))]
+        if crate::arch::loongarch::has_lsx() {
+            backends.push(&LSX);
         }
         #[cfg(all(
             any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),

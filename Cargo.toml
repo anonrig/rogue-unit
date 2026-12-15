@@ -55,6 +55,8 @@ std = ["alloc"]
 portable-simd = []
 # Nightly-only WebAssembly Memory64 (`wasm64`) SIMD128 support (`core::arch::wasm64`, rust#90599).
 wasm64-simd = []
+# LoongArch64 LSX (128-bit SIMD) backend (`core::arch::loongarch64`, stabilizing in Rust 1.101).
+loongarch-simd = []
 
 [lints]
 workspace = true

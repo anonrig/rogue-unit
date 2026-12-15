@@ -20,7 +20,17 @@ use core::{fmt, str};
         ),
         all(
             any(target_arch = "x86", target_arch = "x86_64"),
-            any(target_feature = "avx2", target_feature = "sse4.1", feature = "std")
+            any(
+                target_feature = "avx2",
+                target_feature = "sse4.1",
+                target_feature = "ssse3",
+                feature = "std"
+            )
+        ),
+        all(
+            target_arch = "loongarch64",
+            feature = "loongarch-simd",
+            any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
         ),
         all(
             any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
