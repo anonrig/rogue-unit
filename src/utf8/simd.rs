@@ -1,7 +1,8 @@
 //! Backend-independent SIMD UTF-8 validation.
 //!
 //! Validation dispatches adaptively across four specialized tiers based on the maximum
-//! byte value seen in each 64-byte (NEON) / 128-byte (AVX2) block:
+//! byte value seen in each 64-byte (NEON / SSE4.1 / Wasm SIMD128), 128-byte (AVX2), or
+//! 256-byte (AVX-512) block:
 //!
 //! 1. **ASCII** (`max < 0x80`): 256-byte (16-vector) unrolled OR-reduction loop.
 //! 2. **1+2-byte UTF-8** (`max < 0xE0`, e.g. Latin, Cyrillic, Greek, Arabic, Hebrew):
@@ -1393,6 +1394,15 @@ pub(crate) unsafe fn find_error_block<V: Utf8Vector>(bytes: &[u8]) -> Option<usi
             return None;
         }
         if offset + block > len {
+            while offset + V::LANES <= len && V::load(ptr.add(offset)).is_ascii() {
+                offset += V::LANES;
+            }
+            if offset >= len {
+                return None;
+            }
+            if offset + V::LANES > len && V::load_tail(ptr, offset, len).is_ascii() {
+                return None;
+            }
             return check_tail(ptr, offset, len, V::splat(0), true, offset);
         }
         V::dispatch_non_ascii(ptr, len, offset)

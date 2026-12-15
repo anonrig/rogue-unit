@@ -427,23 +427,18 @@ unsafe fn fix_paired_block<V: Utf16Vector, const IN_PLACE: bool>(
         let lone2 = l2.and_not(ph2).or(lph2.next1(lph3));
         let lone3 = l3.and_not(ph3).or(lph3.next1(V::Mask::none()));
 
-        if IN_PLACE {
-            if lone0.any() {
-                cur[0].replace(lone0).store(buf.dst.add(i));
-            }
-            if lone1.any() {
-                cur[1].replace(lone1).store(buf.dst.add(i + lanes));
-            }
-            if lone2.any() {
-                cur[2].replace(lone2).store(buf.dst.add(i + 2 * lanes));
-            }
-            if lone3.any() {
-                cur[3].replace(lone3).store(buf.dst.add(i + 3 * lanes));
-            }
-        } else {
+        // Both `IN_PLACE` and `!IN_PLACE` already have `cur[0..4]` in `buf.dst[i..]`, so
+        // only vectors with at least one lone surrogate need to be written back.
+        if lone0.any() {
             cur[0].replace(lone0).store(buf.dst.add(i));
+        }
+        if lone1.any() {
             cur[1].replace(lone1).store(buf.dst.add(i + lanes));
+        }
+        if lone2.any() {
             cur[2].replace(lone2).store(buf.dst.add(i + 2 * lanes));
+        }
+        if lone3.any() {
             cur[3].replace(lone3).store(buf.dst.add(i + 3 * lanes));
         }
         true

@@ -1,8 +1,9 @@
 //! Backend built on the experimental `core::simd` portable SIMD API (nightly only).
 //!
-//! The same source compiles to NEON on AArch64, SSE/AVX on x86-64, and SIMD128 on
-//! WebAssembly. It is used by the dispatcher only on targets without a hand-written
-//! backend, and is always available to the tests and benchmarks.
+//! The same endian-independent source compiles to NEON on AArch64, SSE/AVX on x86/x86-64,
+//! SIMD128 on WebAssembly, VMX/VSX on `powerpc64`/`powerpc64le`, z/Vector on `s390x`,
+//! LSX on `loongarch64`, and RVV on `riscv64`. It is used by the dispatcher only on targets
+//! without a hand-written backend, and is always available to the tests and benchmarks.
 
 use core::simd::{
     Mask, Select,
@@ -198,6 +199,14 @@ impl Utf16Mask for Mask<i16, 8> {
     #[inline(always)]
     unsafe fn first_set(self) -> usize {
         self.to_bitmask().trailing_zeros() as usize
+    }
+    #[inline(always)]
+    unsafe fn bitmask4(m: [Self; 4]) -> Option<u64> {
+        let b0 = m[0].to_bitmask();
+        let b1 = m[1].to_bitmask();
+        let b2 = m[2].to_bitmask();
+        let b3 = m[3].to_bitmask();
+        Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
     }
 }
 

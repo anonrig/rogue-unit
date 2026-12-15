@@ -13,7 +13,15 @@ use core::{fmt, str};
 #[cfg_attr(
     not(any(
         all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
-        all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")),
+        all(
+            target_arch = "x86_64",
+            any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
+        ),
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(target_feature = "avx2", target_feature = "sse4.1", feature = "std")
+        ),
+        all(target_arch = "wasm32", target_feature = "simd128"),
         feature = "portable-simd"
     )),
     allow(dead_code, reason = "no SIMD backend in this build")

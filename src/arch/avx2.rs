@@ -1,8 +1,20 @@
-//! x86-64 AVX2 backend.
+//! x86 / x86-64 AVX2 backend.
 //!
-//! Selected at compile time when AVX2 is enabled (e.g. `-C target-cpu=native`), and
-//! otherwise at run time when the `std` feature can detect it.
+//! Selected at compile time when AVX2 is enabled (e.g. `-C target-cpu=haswell` or `native`),
+//! and otherwise at run time when the `std` feature can detect it.
 
+#[cfg(target_arch = "x86")]
+use core::arch::x86::{
+    __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi8, _mm256_alignr_epi8, _mm256_and_si256,
+    _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
+    _mm256_cmpeq_epi16, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_min_epu8,
+    _mm256_min_epu16, _mm256_movemask_epi8, _mm256_or_si256, _mm256_packs_epi16,
+    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_epi16, _mm256_set1_epi8,
+    _mm256_set1_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+    _mm256_storeu_si256, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_subs_epu8, _mm256_subs_epu16,
+    _mm256_testz_si256, _mm256_xor_si256,
+};
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi8, _mm256_alignr_epi8, _mm256_and_si256,
     _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
@@ -15,6 +27,7 @@ use core::arch::x86_64::{
 };
 
 use crate::{
+    arch::sse41,
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
         load_short_padded, locate_error_simd, run_general_inline, run_three_byte_inline,
@@ -498,8 +511,14 @@ pub(crate) unsafe fn utf8_to_well_formed_slow(
 /// The CPU must support AVX2.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn utf16_find_lone(s: &[u16]) -> Option<usize> {
-    // SAFETY: the caller guarantees AVX2 support.
-    unsafe { find_lone_generic::<U16x16>(s) }
+    // SAFETY: the caller guarantees AVX2 support (which implies SSE4.1).
+    unsafe {
+        if s.len() < U16x16::LANES {
+            find_lone_generic::<sse41::U16x8>(s)
+        } else {
+            find_lone_generic::<U16x16>(s)
+        }
+    }
 }
 
 /// See [`fix_generic`].
@@ -513,6 +532,12 @@ pub(crate) unsafe fn utf16_fix<const IN_PLACE: bool>(
     len: usize,
     start: usize,
 ) {
-    // SAFETY: forwarded from the caller.
-    unsafe { fix_generic::<U16x16, IN_PLACE>(src, dst, len, start) }
+    // SAFETY: forwarded from the caller; AVX2 implies SSE4.1.
+    unsafe {
+        if len - start < U16x16::LANES {
+            fix_generic::<sse41::U16x8, IN_PLACE>(src, dst, len, start);
+        } else {
+            fix_generic::<U16x16, IN_PLACE>(src, dst, len, start);
+        }
+    }
 }
