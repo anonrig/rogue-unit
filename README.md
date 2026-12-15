@@ -34,7 +34,7 @@ rogue_unit::utf16::to_well_formed_in_place(&mut buf);              // no allocat
 ## Benchmarks
 
 Median throughput in **GiB/s** (higher is better), measured with
-[criterion](https://github.com/bheisler/criterion.rs) on an **Apple M4 Pro** (macOS,
+[criterion](https://github.com/bheisler/criterion.rs) on an **Apple M5 Max** (macOS,
 Rust 1.100, `lto = "fat"`, `codegen-units = 1`). In each row, the fastest result
 (within 0.5%) is **bold**. To reproduce, run `cargo bench -p rogue-unit-bench`, then
 `python3 scripts/readme_results.py`.
@@ -43,12 +43,13 @@ Rust 1.100, `lto = "fat"`, `codegen-units = 1`). In each row, the fastest result
 
 | task (64 KiB / 32 Ki units) | rogue-unit | best competitor | vs. `std` |
 |---|---:|---:|---:|
-| UTF-8 validation, CJK text | **13.4** | 13.0 (simdutf8::basic) | 6.5× |
-| UTF-8 validation, ASCII | **177** | 174 (simdutf8::compat) | 3.2× |
-| `isWellFormed`, no surrogates | **78.9** | 39.6 (simdutf) | 10.5× |
-| `isWellFormed`, emoji | **35.9** | 24.0 (simdutf) | 4.6× |
-| `toWellFormed`, well-formed input | **36.7** | 22.2 (simdutf) | 36× |
-| `toWellFormed`, a lone surrogate every 256 units | **27.6** | 19.2 (simdutf) | 27× |
+| UTF-8 validation, Latin text | **30.2** | 13.9 (simdutf8::basic) | 8.1× |
+| UTF-8 validation, CJK text | **23.2** | 13.9 (simdutf8::basic) | 10.5× |
+| UTF-8 validation, ASCII | 184 | 186 (simdutf8::compat) | 3.1× |
+| `isWellFormed`, no surrogates | **162** | 62.7 (simdutf) | 19.8× |
+| `isWellFormed`, emoji | **65.5** | 31.5 (simdutf) | 8.0× |
+| `toWellFormed`, well-formed input | **62.4** | 29.7 (simdutf) | 54× |
+| `toWellFormed`, a lone surrogate every 256 units | **53.9** | 19.5 (simdutf) | 47× |
 
 ### Competitors
 
@@ -83,46 +84,46 @@ competitor can look fast by being wrong.
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | **16.90** | 9.85 | 7.38 | 10.77 | 10.84 | 10.24 |
-| 1 KiB | 134 | 80.20 | 84.53 | **137** | **138** | 49.72 |
-| 64 KiB | **177** | 170 | 112 | 171 | 174 | 54.82 |
-| 1 MiB | 102 | **105** | 105 | **105** | 102 | 52.39 |
+| 32 B | **31.62** | 10.47 | 7.42 | 12.83 | 13.03 | 12.30 |
+| 1 KiB | **169** | 139 | 89.51 | 152 | 151 | 53.60 |
+| 64 KiB | 184 | 184 | 124 | 175 | **186** | 60.04 |
+| 1 MiB | 124 | 125 | 124 | **125** | **126** | 57.55 |
 
 #### `latin`
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | 4.73 | 3.26 | **4.95** | 2.50 | 2.48 | 2.55 |
-| 1 KiB | **13.23** | 12.43 | 12.53 | 12.71 | 12.54 | 3.33 |
-| 64 KiB | **13.47** | 12.65 | 13.01 | 12.61 | 12.66 | 3.40 |
-| 1 MiB | **13.25** | 12.54 | 12.99 | 12.96 | 12.63 | 3.64 |
+| 32 B | **9.09** | 3.29 | 5.17 | 2.63 | 2.66 | 2.61 |
+| 1 KiB | **29.00** | 13.26 | 13.71 | 13.70 | 13.13 | 3.60 |
+| 64 KiB | **30.23** | 13.48 | 13.87 | 13.90 | 13.46 | 3.71 |
+| 1 MiB | **31.48** | 13.42 | 13.78 | 13.83 | 13.26 | 3.64 |
 
 #### `cyrillic`
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | 4.78 | 2.02 | **4.95** | 2.72 | 2.54 | 2.74 |
-| 1 KiB | **13.42** | 12.56 | 12.51 | 12.92 | 12.56 | 2.08 |
-| 64 KiB | **13.40** | 12.43 | 12.75 | 12.98 | 12.47 | 2.74 |
-| 1 MiB | **13.07** | 12.45 | 12.58 | 12.49 | 12.33 | 2.64 |
+| 32 B | **9.81** | 2.46 | 5.10 | 2.91 | 3.00 | 2.76 |
+| 1 KiB | **28.87** | 13.39 | 13.60 | 13.52 | 13.30 | 2.87 |
+| 64 KiB | **31.24** | 13.46 | 13.81 | 13.70 | 13.38 | 2.89 |
+| 1 MiB | **31.47** | 13.53 | 13.89 | 13.81 | 13.48 | 2.96 |
 
 #### `cjk`
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | 3.85 | 3.40 | **4.11** | 1.85 | 1.88 | 1.88 |
-| 1 KiB | **13.38** | 12.45 | 12.75 | 12.43 | 12.43 | 1.96 |
-| 64 KiB | **13.42** | 12.57 | 12.87 | 12.96 | 12.18 | 2.05 |
-| 1 MiB | **13.34** | 12.37 | 12.99 | 12.97 | 12.61 | 2.07 |
+| 32 B | **7.98** | 3.60 | 4.27 | 2.16 | 2.14 | 2.33 |
+| 1 KiB | **21.21** | 13.39 | 13.35 | 13.65 | 13.33 | 2.37 |
+| 64 KiB | **23.24** | 13.48 | 13.86 | 13.87 | 13.47 | 2.22 |
+| 1 MiB | **23.18** | 13.23 | 13.66 | 13.89 | 13.50 | 2.24 |
 
 #### `emoji`
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | 4.74 | 2.38 | **4.88** | 2.34 | 2.45 | 2.41 |
-| 1 KiB | **13.44** | 12.54 | 12.56 | 12.80 | 12.50 | 2.51 |
-| 64 KiB | **13.57** | 12.33 | 12.76 | 12.67 | 12.63 | 2.53 |
-| 1 MiB | **13.56** | 12.68 | 12.91 | 12.84 | 12.50 | 2.49 |
+| 32 B | **9.57** | 3.06 | 5.09 | 2.87 | 2.62 | 2.73 |
+| 1 KiB | **14.84** | 13.34 | 13.36 | 13.83 | 13.37 | 2.72 |
+| 64 KiB | **15.35** | 13.50 | 13.86 | 13.88 | 13.54 | 3.00 |
+| 1 MiB | **15.88** | 13.33 | 13.87 | 13.69 | 13.53 | 2.87 |
 
 #### `mixed`
 
@@ -131,22 +132,22 @@ short-ASCII path.
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | **16.95** | 9.90 | 7.50 | 10.28 | 10.42 | 10.04 |
-| 1 KiB | **13.30** | 12.48 | 12.84 | 12.87 | 12.48 | 2.56 |
-| 64 KiB | **13.14** | 12.65 | 12.96 | 13.01 | 12.66 | 2.63 |
-| 1 MiB | **13.48** | 12.63 | 13.00 | 13.00 | 12.64 | 2.70 |
+| 32 B | **32.07** | 10.74 | 7.58 | 12.24 | 12.41 | 11.77 |
+| 1 KiB | **14.25** | 13.31 | 13.70 | 13.30 | 13.34 | 2.75 |
+| 64 KiB | **15.71** | 13.38 | 13.75 | 13.43 | 13.29 | 2.80 |
+| 1 MiB | **15.32** | 13.43 | 13.72 | 13.65 | 13.43 | 2.80 |
 
 ### UTF-8 lossy decoding: `utf8::to_well_formed`, like `TextDecoder` (64 KiB `mixed`)
 
-Valid input is returned without copying. With errors, this crate re-validates from
-each error, which loses to the streaming decoders when errors are dense (see
-[Limitations](#limitations)).
+Valid input is returned without copying. Invalid input is decoded in a single streaming
+SIMD pass (`to_well_formed_streaming`), adapting between 4-block sparse stepping and
+single-vector dense stepping with inline short-span copies.
 
 | input | **rogue-unit** | encoding_rs | std |
 |---|---:|---:|---:|
-| error-every-4KiB | 8.64 | **9.76** | 2.64 |
-| error-every-64B | 1.10 | 1.38 | **1.87** |
-| valid | **13.69** | 12.62 | 2.55 |
+| error-every-4KiB | **11.21** | 10.42 | 2.76 |
+| error-every-64B | **3.81** | 1.48 | 2.05 |
+| valid | **15.69** | 13.40 | 2.85 |
 
 ### UTF-16 `isWellFormed`
 
@@ -154,37 +155,37 @@ each error, which loses to the streaming decoders when errors are dense (see
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **11.99** | 8.96 | 4.92 | 9.97 | 5.33 |
-| 512 units | **56.43** | 16.57 | 4.94 | 34.03 | 6.75 |
-| 32 Kiunits | **78.92** | 16.67 | 5.55 | 39.60 | 7.49 |
-| 512 Kiunits | **78.99** | 17.08 | 5.60 | 39.22 | 7.24 |
+| 16 units | **14.66** | 10.45 | 5.41 | 12.69 | 6.05 |
+| 512 units | **156** | 17.84 | 5.26 | 44.24 | 7.69 |
+| 32 Kiunits | **162** | 18.26 | 6.07 | 62.67 | 8.16 |
+| 512 Kiunits | **124** | 18.28 | 5.95 | 49.07 | 7.99 |
 
 #### `cjk`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **12.07** | 9.21 | 4.98 | 9.97 | 5.46 |
-| 512 units | **56.59** | 15.99 | 4.86 | 32.46 | 6.73 |
-| 32 Kiunits | **77.51** | 17.15 | 5.49 | 39.71 | 7.51 |
-| 512 Kiunits | **79.20** | 17.07 | 5.55 | 39.93 | 7.22 |
+| 16 units | **15.24** | 10.05 | 5.38 | 11.72 | 5.69 |
+| 512 units | **154** | 17.86 | 5.24 | 44.03 | 7.46 |
+| 32 Kiunits | **162** | 18.22 | 5.97 | 63.36 | 8.01 |
+| 512 Kiunits | **123** | 18.34 | 6.06 | 63.45 | 8.08 |
 
 #### `emoji`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **12.00** | 4.78 | 5.71 | 8.59 | 7.83 |
-| 512 units | **31.79** | 6.65 | 6.79 | 20.04 | 7.09 |
-| 32 Kiunits | **35.87** | 6.06 | 6.98 | 23.98 | 7.87 |
-| 512 Kiunits | **35.90** | 6.77 | 7.06 | 22.49 | 7.51 |
+| 16 units | **15.25** | 5.58 | 6.21 | 11.16 | 7.59 |
+| 512 units | **58.11** | 7.14 | 7.28 | 27.95 | 7.70 |
+| 32 Kiunits | **65.52** | 7.47 | 7.53 | 31.45 | 8.17 |
+| 512 Kiunits | **65.35** | 7.62 | 7.56 | 31.57 | 8.78 |
 
 #### `mixed`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **12.20** | 9.19 | 4.98 | 9.99 | 5.39 |
-| 512 units | **34.31** | 14.75 | 5.64 | 22.63 | 6.38 |
-| 32 Kiunits | **37.05** | 15.19 | 5.58 | 22.47 | 6.34 |
-| 512 Kiunits | **37.05** | 15.04 | 5.67 | 22.56 | 6.29 |
+| 16 units | **15.31** | 10.41 | 5.32 | 13.52 | 5.55 |
+| 512 units | **55.96** | 14.60 | 5.49 | 27.51 | 6.77 |
+| 32 Kiunits | **53.31** | 15.33 | 5.67 | 29.22 | 6.28 |
+| 512 Kiunits | **60.83** | 15.33 | 6.06 | 29.73 | 6.67 |
 
 ### UTF-16 `toWellFormed` (32 Ki code units)
 
@@ -195,25 +196,25 @@ equivalent is to validate first, then allocate and convert only if the input is 
 
 | input | **rogue-unit (Cow)** | simdutf (C++) validate+convert | std (collect) |
 |---|---:|---:|---:|
-| lone-every-16 | 14.25 | **15.23** | 0.97 |
-| lone-every-256 | **27.60** | 19.19 | 1.02 |
-| lone-every-4096 | **30.29** | 19.39 | 1.04 |
-| valid-ascii | **79.26** | 36.82 | 1.07 |
-| valid-cjk | **79.34** | 31.15 | 1.07 |
-| valid-emoji | **35.66** | 23.00 | 1.18 |
-| valid-mixed | **36.67** | 22.25 | 1.03 |
+| lone-every-16 | **28.74** | 15.27 | 1.08 |
+| lone-every-256 | **53.90** | 19.48 | 1.14 |
+| lone-every-4096 | **56.28** | 20.09 | 1.18 |
+| valid-ascii | **163** | 63.00 | 1.30 |
+| valid-cjk | **163** | 62.75 | 1.31 |
+| valid-emoji | **64.84** | 31.84 | 1.40 |
+| valid-mixed | **62.36** | 29.71 | 1.16 |
 
 #### Into a caller-provided buffer (every code unit is written)
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| lone-every-16 | 14.99 | 5.93 | 3.12 | **21.81** | 2.06 |
-| lone-every-256 | 28.01 | 10.51 | 3.10 | **30.08** | 2.24 |
-| lone-every-4096 | **32.43** | 11.71 | 3.36 | 29.88 | 2.33 |
-| valid-ascii | **46.13** | 14.67 | 3.73 | 31.14 | 2.50 |
-| valid-cjk | **44.57** | 14.65 | 3.45 | 30.54 | 2.51 |
-| valid-emoji | **30.80** | 6.30 | 6.22 | 30.49 | 2.24 |
-| valid-mixed | **33.10** | 13.34 | 3.36 | 30.77 | 2.33 |
+| lone-every-16 | **32.33** | 6.86 | 3.16 | 23.20 | 2.29 |
+| lone-every-256 | **59.17** | 11.05 | 3.27 | 31.87 | 2.44 |
+| lone-every-4096 | **68.29** | 12.69 | 3.54 | 32.16 | 2.54 |
+| valid-ascii | **102** | 15.47 | 4.01 | 34.01 | 2.97 |
+| valid-cjk | **114** | 15.58 | 3.80 | 33.85 | 2.70 |
+| valid-emoji | **65.66** | 7.02 | 6.44 | 33.28 | 2.82 |
+| valid-mixed | **67.07** | 13.29 | 3.64 | 33.89 | 2.56 |
 
 #### In place
 
@@ -222,13 +223,13 @@ timed region.
 
 | input | **rogue-unit** | encoding_rs |
 |---|---:|---:|
-| lone-every-16 | **14.91** | 6.06 |
-| lone-every-256 | **27.52** | 11.04 |
-| lone-every-4096 | **32.18** | 13.22 |
-| valid-ascii | **77.96** | 17.02 |
-| valid-cjk | **76.90** | 16.72 |
-| valid-emoji | **35.62** | 6.94 |
-| valid-mixed | **36.50** | 14.56 |
+| lone-every-16 | **31.34** | 6.86 |
+| lone-every-256 | **59.12** | 12.41 |
+| lone-every-4096 | **61.46** | 14.43 |
+| valid-ascii | **108** | 18.06 |
+| valid-cjk | **112** | 18.14 |
+| valid-emoji | **65.53** | 7.39 |
+| valid-mixed | **62.94** | 15.10 |
 
 ### Backends compared
 
@@ -241,98 +242,89 @@ API. To run them: `cargo +nightly bench -p rogue-unit-bench --features portable-
 
 | input | neon | portable | scalar |
 |---|---:|---:|---:|
-| ascii | **177** | **176** | 55.49 |
-| cjk | **13.66** | 13.44 | 2.07 |
-| mixed | **13.62** | 13.17 | 2.65 |
+| ascii | **187** | **187** | 61.32 |
+| cjk | **22.81** | **22.70** | 2.21 |
+| mixed | 15.62 | **15.73** | 2.81 |
 
 #### UTF-16 `isWellFormed` (32 Ki units)
 
 | input | neon | portable | scalar |
 |---|---:|---:|---:|
-| ascii | **76.67** | 72.77 | 13.18 |
-| emoji | **35.83** | 34.00 | 3.46 |
-| mixed | **36.20** | 35.87 | 10.77 |
+| ascii | **163** | 113 | 25.10 |
+| emoji | **65.30** | 37.24 | 4.16 |
+| mixed | **62.26** | 39.49 | 19.30 |
 
 #### UTF-16 `toWellFormed` into a buffer (32 Ki units)
 
 | input | neon | portable | scalar |
 |---|---:|---:|---:|
-| lone-every-256 | 28.21 | **29.27** | 6.10 |
-| valid-emoji | **31.72** | 31.13 | 4.36 |
+| lone-every-256 | **56.53** | 34.11 | 14.85 |
+| valid-emoji | **62.46** | 36.37 | 4.03 |
 
 <!-- RESULTS:END -->
 
 ## How it works
 
-### UTF-8: the lookup algorithm, with run-length specialization
+### UTF-8: adaptive 4-tier validation and streaming lossy decoding
 
-Validation uses the Keiser–Lemire "lookup" algorithm (the one in simdjson and simdutf):
-each byte and the byte before it are classified by three 16-entry table lookups
-(`tbl` on NEON, `vpshufb` on AVX2) whose AND is non-zero exactly for invalid pairs, plus
-a saturating-subtract check that the 2nd–4th bytes of 3- and 4-byte sequences are
-continuations. That part is standard; what this crate adds is in the driver loop
-(`src/utf8/simd.rs`):
+Validation dispatches adaptively across four specialized SIMD tiers based on the maximum
+byte value in each 4-vector block (`src/utf8/simd.rs`):
 
-- **ASCII runs get their own loop.** Once a 64-byte block is ASCII, the loop checks
-  128 bytes per horizontal reduction and touches no validation state; the state is reset
-  once, on exit, to zeros (any ASCII byte classifies identically as the "previous byte",
-  so zeros are an exact stand-in). This took pure-ASCII throughput from 112 to 176 GiB/s.
-- **Non-ASCII runs skip the ASCII test.** In a non-ASCII run, 4 blocks are validated
-  back to back without testing each for ASCII first (the full check is correct for
-  ASCII too), and the error accumulator is tested once per run. This is what puts
-  non-ASCII throughput *above* simdutf and simdutf8, which test every 64-byte block.
-- **Exact errors at no cost to the fast path.** The loop only reports the first
-  unchecked run that contains an error; since every sequence *ending* before that run is
-  valid, a scalar decoder restarts at most 3 bytes earlier to find the exact
-  `valid_up_to` / `error_len` (`core::str` semantics, which are also WHATWG's "maximal
-  subparts"). `simdutf8::basic` is fast because it gives up error positions; this keeps
-  them.
-- **Short strings skip SIMD.** Inputs under 64 bytes are first checked for ASCII with
-  overlapping 8-byte integer loads, which beats copying into a padded SIMD block.
+1. **ASCII (`max < 0x80`):** a 16-vector unrolled OR-reduction fast entry (256 B on
+   NEON/SSE4.1/Wasm, 512 B on AVX2, 1,024 B on AVX-512) with zero stack frame or
+   callee-saved SIMD spills, plus a pure-ASCII tail shortcut before loading any lookup
+   tables.
+2. **1+2-byte UTF-8 (`max < 0xE0`, Latin / Cyrillic / Greek / Arabic / Hebrew):** 8 ALU
+   instructions per vector (`prev_lead == is_cont`, `max < 0xE0`, and `min(v + 0x40) >= 2`
+   to reject overlong `0xC0`/`0xC1`).
+3. **1+3-byte UTF-8 (`max < 0xF0`, CJK):** 11 instructions per vector using a single table
+   lookup (`CJK_LEAD_TABLE`) to isolate unrestricted 3-byte leads (`0xE1..=0xEC`,
+   `0xEE..=0xEF`) and verify `is_cont == (prev1_is_3 | prev2_is_3)`.
+4. **General UTF-8 (Keiser–Lemire lookup):** handles every 1- to 4-byte sequence with
+   precomputed `b1 = BYTE_1_HIGH[hi] & BYTE_1_LOW[lo]` (computing `shr4` once per vector
+   instead of twice), running multi-block stretches per horizontal error check.
 
-### UTF-16: a stateless lone-surrogate mask
+- **Exact errors at no cost to the fast path.** On error, `locate_error_simd` pinpoints
+  the exact failing byte with SIMD (`first_nonzero`) so the scalar decoder inspects only
+  the single failing sequence (`core::str` / WHATWG maximal subpart semantics).
+- **Zero-`_memcpy` short strings and tails.** Pure-ASCII inputs under 64 bytes use
+  branchless overlapping `u64`/`u32` loads. Non-ASCII tails use an overlapping zero-padded
+  shuffle (`vqtbl1q_u8` on NEON, `pshufb` on SSE4.1, `i8x16.swizzle` on Wasm), a single
+  page-fault-safe masked load (`vmovdqu8 zmm{k}{z}`) on AVX-512, or branchless stack
+  padding.
+- **Single-pass streaming lossy decoding (`utf8::to_well_formed`).** Valid input is
+  borrowed without copying; invalid input is decoded in one streaming SIMD pass
+  (`to_well_formed_streaming`), adapting between 4-block sparse stepping and 1-vector
+  dense stepping with inline short-span copies.
 
-A code unit is a lone surrogate iff it is a high surrogate not followed by a low one, or
-a low surrogate not preceded by a high one. That depends only on the unit and its two
-neighbours, so a whole vector is classified from three *overlapping unaligned loads*,
-with no carried state:
+### UTF-16: single-load carried-high-surrogate validation and hybrid patching
+
+A code unit is a lone surrogate iff it is a high surrogate (`0xD800..=0xDBFF`) not
+followed by a low surrogate (`0xDC00..=0xDFFF`), or a low surrogate not preceded by a
+high one. Instead of issuing overlapping unaligned loads, both `find_lone` and `fix` start
+at index `0` and carry each vector's `is_high` mask across vector boundaries (`prev1` /
+`next1`), loading every code unit from memory **once**:
 
 ```text
-lone = (is_high(cur) & !is_low(next)) | (is_low(cur) & !is_high(prev))
+mismatch = prev_high ^ is_low
+lone     = (is_low & !prev_high) | next1(prev_high & !is_low)
 ```
 
-The same mask drives `toWellFormed`: `select(lone, 0xFFFD, cur)`. It is even correct in
-place, because replacing a lone surrogate with U+FFFD never changes whether a neighbour
-is lone (a lone high is never followed by a low, a lone low never preceded by a high).
+Each 4-vector block escalates adaptively through three levels:
 
-Computing that mask everywhere is wasteful, so each block of 64 code units (NEON)
-escalates through three levels only as far as it needs to:
+1. **Clean**: 8-vector horizontal minimum (`(x - 0xD800) < 0x0800`; 256 B on NEON/AVX2,
+   512 B on AVX-512). Most text stops here.
+2. **Paired**: `prev_high == is_low` across 4 vectors. Emoji-heavy text stops here.
+3. **Broken**: sparse errors (`<= 8` mismatches per block) are patched via a packed
+   bitmask (`bitmask4`), while dense broken runs escalate to a branchless SIMD replacement
+   loop.
 
-1. **Clean**: are there any surrogates? `(x & 0xF800) == 0xD800`. Most text stops here.
-2. **Paired**: are all surrogates paired? A string has no lone surrogates iff
-   `is_high(s[j-1]) == is_low(s[j])` for every adjacent pair, which costs half as much as
-   the full mask. Emoji-heavy text stops here.
-3. **Broken**: compute the per-lane mask and replace.
-
-The level a block *starts* at is adaptive. After a block needs the pair check, the next
-4 blocks start there, skipping a test that would fail anyway. After *two* consecutive
-blocks need replacements, blocks start at level 3. A single lone surrogate is usually an
-isolated error, so it doesn't trigger that. Text is locally uniform, so this lets
-surrogate-dense input run at full speed without slowing the common case.
-
-On NEON, *finding* lone surrogates uses a `vld2q_u8` load, which de-interleaves 16 code
-units into a vector of low bytes and a vector of high bytes. Every question above can be
-answered from the high byte alone, so one 16-byte comparison classifies 16 code units
-instead of 8. (simdutf uses the same trick.) *Replacing* them uses plain 16-bit lanes
-instead. When every block has to be written back, the re-interleaving store (`vst2q_u8`)
-costs more than the narrower comparisons save. That was measured, not guessed: with
-`vld2`/`vst2`, `toWellFormed` into a buffer ran at 26 GiB/s on the emoji and mixed
-inputs; with 16-bit lanes it runs at 31 and 33 GiB/s. Inputs shorter than a block finish with one
-overlapping vector instead of a scalar loop.
-
-`to_well_formed` returns `Cow::Borrowed` for well-formed input. Otherwise it `memcpy`s
-the prefix before the first lone surrogate (found by the validator) and runs the kernel
-only from there.
+On NEON, both validation and replacement use plain `ldp` / `stp` (`vld1q_u16` /
+`vst1q_u16`) to load and store 16 code units at a time, extracting all 16 high bytes with
+a single `uzp2.16b` so every surrogate test runs at 16 code units per 16-byte instruction
+without `vld2`/`vst2` overhead. `to_well_formed` returns `Cow::Borrowed` for well-formed
+input, or `memcpy`s the clean prefix and runs the kernel only from the first lone
+surrogate onward.
 
 ### Dispatch and backends
 
@@ -347,15 +339,14 @@ only from there.
 | scalar | everything else | fallback; UTF-16 uses endian-independent SWAR (4 units per `u64`) |
 
 The algorithms are written once, generic over small traits (`Utf8Vector`, and
-`Utf16Vector` with its `Utf16Mask`). Each backend implements them with its intrinsics in
-about 100 lines. The UTF-16 trait has semantic operations (`highs`, `lows`,
-`surrogates`, `replace`) rather than raw arithmetic. That lets NEON's validator use the
-de-interleaved representation, while its replacer, AVX2 and `core::simd` use 16-bit
-lanes. The
-generic functions are `#[inline(always)]`, so they are compiled into each backend's
-`#[target_feature]` entry point with that backend's instructions (the pattern oxc's
-`oxc_simd` uses). On AArch64 the public functions call NEON code directly, with no
-dispatch at all.
+`Utf16Vector` with its `Utf16Mask`). Each backend implements them with its intrinsics.
+The UTF-16 trait has semantic operations (`any_surrogate4`, `any_surrogate8`, `classify`,
+`replace`) rather than raw arithmetic, which lets NEON extract 16 high bytes with
+`vuzp2q_u8`, AVX-512 operate on native 32-bit opmasks (`__mmask32`), and SSE4.1 / AVX2 /
+Wasm / `core::simd` use 16-bit vector lanes. The generic functions are `#[inline(always)]`,
+so they are compiled into each backend's `#[target_feature]` entry point with that
+backend's instructions (the pattern oxc's `oxc_simd` uses). On AArch64 and WebAssembly
+SIMD128 the public functions call SIMD code directly, with no dispatch at all.
 
 **Why Rust intrinsics and not C++?** SIMD kernels are often written in C++ and called
 through FFI, but that is unnecessary here: `core::arch` exposes the
@@ -370,12 +361,13 @@ cannot be inlined.
   web-platform-tests `encoding/` suite that applies (`textdecoder-fatal`,
   `textdecoder-eof`, `textdecoder-utf16-surrogates`, `textencoder-utf16-surrogates`,
   `api-surrogates-utf8`), and test262's `toWellFormed`/`isWellFormed` cases. Each runs
-  on every backend, embedded at 141 offsets in ASCII, 2-byte, 3-byte and surrogate-pair
-  text, so it lands on every vector and block boundary.
+  on every backend, embedded across 16-, 32-, 64-, 128- and 256-unit boundaries in ASCII,
+  2-byte, 3-byte and surrogate-pair text.
 - **Exhaustive** (`tests/exhaustive.rs`): all 16.8 million 1-, 2- and 3-byte inputs at
-  four positions (including across a block boundary and at end of input); every 4-byte
-  combination of the 25 bytes where UTF-8's rules change, at 12 offsets; every UTF-16
-  sequence of up to 3 interesting code units at 18 offsets in two kinds of text.
+  five positions (including across 64-, 128- and 256-byte boundaries and at end of
+  input); every 4-byte combination of the 25 bytes where UTF-8's rules change, at 14
+  offsets; every UTF-16 sequence of up to 3 interesting code units at 21 offsets in two
+  kinds of text.
 - **Differential**: 40,000 random inputs checked against `core::str::from_utf8` (exact
   error position), `String::from_utf8_lossy`, and a line-by-line transcription of the
   ECMA-262 `toWellFormed` algorithm; on every backend, through all three output modes
@@ -401,7 +393,7 @@ cannot be inlined.
     On stable they use the endian-independent scalar/SWAR fallback; on nightly, enabling
     `--features portable-simd` vectorizes them through LLVM (`core::simd`).
 - **Performance is tuned and measured on Apple Silicon only.** Every number in this README
-  is from an M4 Pro.
+  is from an Apple M5 Max.
   - The x86-64 (AVX-512, AVX2, SSE4.1) and WebAssembly SIMD128 backends are *correct*: the
     full conformance, exhaustive and differential test suite runs on every one of them in
     CI (real x86-64 Linux hardware for SSE4.1/AVX2, native or Intel SDE `-skx` for AVX-512,
@@ -412,7 +404,7 @@ cannot be inlined.
   has changed between nightlies.
   - The dispatcher uses it only on targets without a hand-written backend (e.g.
     PowerPC AltiVec/VSX, IBM Z z/Vector, LoongArch LSX, RISC-V RVV via LLVM).
-  - It can't use NEON's de-interleaving trick (`core::simd` has no portable `vld2`).
+  - It uses 16-bit lanes rather than NEON's high-byte `uzp2` packing.
     See [the backend comparison](#backends-compared) for what that costs.
 - **Big-endian targets use the scalar code on stable** (or `portable-simd` on nightly). It
   is correct there (CI runs the tests on big-endian PowerPC under QEMU).
@@ -425,19 +417,9 @@ cannot be inlined.
   happens.
 - **No transcoding.** UTF-8 ↔ UTF-16 conversion is out of scope. `utf8::to_well_formed`
   (lossy decoding) is the only UTF-8 function that allocates, and only for invalid input.
-- **Where competitors are faster** (all visible in the tables above):
-  - *Lossy UTF-8 decoding with dense errors.* `to_well_formed` restarts validation after
-    every error. With an error every 64 bytes, `std` is about 1.7× faster.
-    `encoding_rs`'s streaming decoder is also ahead when errors are frequent. Valid input,
-    the common case, is the fastest of the three.
-  - *`toWellFormed` with a lone surrogate every ~16 code units*, an adversarial density:
-    simdutf, which fixes errors with a scalar loop over a bitmask, is about 1.5× faster
-    writing into a buffer.
-  - *Very short non-ASCII UTF-8* (32 bytes): simdutf is slightly ahead (about 4.9 vs
-    4.7 GiB/s), because the padded-block copy is a fixed cost at that size.
-- **Very short inputs:** UTF-16 strings shorter than 10 code units use the scalar code.
-  Short non-ASCII UTF-8 is copied into a zero-padded 64-byte block for the SIMD check,
-  which is a fixed cost of a few nanoseconds.
+- **Very short inputs:** UTF-16 strings shorter than 8 code units use the scalar SWAR code.
+  Short non-ASCII UTF-8 (under one SIMD vector) uses branchless stack padding (or a single
+  masked load on AVX-512) rather than a heap or `memcpy` call.
 - **No C++ in the library.** C++ kernels behind FFI turned out to be unnecessary (see
   "Why Rust intrinsics and not C++?"), so the library is pure Rust. The only C++ is the
   simdutf competitor in `bench/`, which builds with Clang or GCC on macOS and Linux.
