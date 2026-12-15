@@ -45,6 +45,11 @@ pub(crate) trait Utf8Vector: Copy {
     /// # Safety
     /// `ptr` must be valid for reading `LANES` bytes, and the CPU must support the backend.
     unsafe fn load(ptr: *const u8) -> Self;
+    /// Store `LANES` bytes to `ptr`, which does not need to be aligned.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for writing `LANES` bytes, and the CPU must support the backend.
+    unsafe fn store(self, ptr: *mut u8);
     /// Load the remaining `len - offset` bytes (`0 < len - offset < LANES`) from
     /// `ptr[offset..len]`, zero-padded to `LANES` bytes.
     ///
@@ -119,6 +124,11 @@ pub(crate) trait Utf8Vector: Copy {
     /// # Safety
     /// The CPU must support the backend.
     unsafe fn is_cjk_lead(self) -> Self;
+    /// Bytewise equality: `0xFF` where `self == other`, `0x00` elsewhere.
+    ///
+    /// # Safety
+    /// The CPU must support the backend.
+    unsafe fn eq(self, other: Self) -> Self;
     /// Return a mask with bit 7 (`0x80`) set wherever `prev2 >= 0xE0 || prev3 >= 0xF0`,
     /// and bits 0..6 clear.
     ///
@@ -205,6 +215,22 @@ pub(crate) trait Utf8Vector: Copy {
         // SAFETY: forwarded from the caller.
         unsafe { run_three_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
     }
+    /// Out-of-line entry for [`run_four_byte_inline`].
+    ///
+    /// # Safety
+    /// Same as [`run_four_byte_inline`].
+    #[inline(always)]
+    unsafe fn dispatch_four_byte(
+        ptr: *const u8,
+        len: usize,
+        offset: &mut usize,
+        first: [Self; 4],
+        prev_input: &mut Self,
+        prev_clean: bool,
+    ) -> bool {
+        // SAFETY: forwarded from the caller.
+        unsafe { run_four_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
+    }
     /// Out-of-line entry for [`run_general_inline`].
     ///
     /// # Safety
@@ -255,19 +281,19 @@ pub(crate) unsafe fn load_short_padded<const N: usize>(ptr: *const u8, len: usiz
 }
 
 // Error bits. Each names a pair of (previous byte, current byte) patterns that is invalid.
-const TOO_SHORT: u8 = 1 << 0; // 11______ 0_______ | 11______ 11______
-const TOO_LONG: u8 = 1 << 1; // 0_______ 10______
+pub(crate) const TOO_SHORT: u8 = 1 << 0; // 11______ 0_______ | 11______ 11______
+pub(crate) const TOO_LONG: u8 = 1 << 1; // 0_______ 10______
 const OVERLONG_3: u8 = 1 << 2; // 11100000 100_____
 const TOO_LARGE: u8 = 1 << 3; // 11110100 1001____ and larger
 const SURROGATE: u8 = 1 << 4; // 11101101 101_____
 const OVERLONG_2: u8 = 1 << 5; // 1100000_ 10______
 const TOO_LARGE_1000: u8 = 1 << 6; // 11110101 1000____ and larger
 const OVERLONG_4: u8 = 1 << 6; // 11110000 1000____
-const TWO_CONTS: u8 = 1 << 7; // 10______ 10______
+pub(crate) const TWO_CONTS: u8 = 1 << 7; // 10______ 10______
 const CARRY: u8 = TOO_SHORT | TOO_LONG | TWO_CONTS;
 
 /// Indexed by the high nibble of the previous byte.
-static BYTE_1_HIGH: [u8; 16] = [
+pub(crate) const BYTE_1_HIGH: [u8; 16] = [
     // 0_______ ________ <ASCII in byte 1>
     TOO_LONG,
     TOO_LONG,
@@ -293,7 +319,7 @@ static BYTE_1_HIGH: [u8; 16] = [
 ];
 
 /// Indexed by the low nibble of the previous byte.
-static BYTE_1_LOW: [u8; 16] = [
+pub(crate) const BYTE_1_LOW: [u8; 16] = [
     // ____0000 ________
     CARRY | OVERLONG_3 | OVERLONG_2 | OVERLONG_4,
     // ____0001 ________
@@ -321,7 +347,7 @@ static BYTE_1_LOW: [u8; 16] = [
 ];
 
 /// Indexed by the high nibble of the current byte.
-static BYTE_2_HIGH: [u8; 16] = [
+pub(crate) const BYTE_2_HIGH: [u8; 16] = [
     // ________ 0_______ <ASCII in byte 2>
     TOO_SHORT,
     TOO_SHORT,
@@ -423,6 +449,8 @@ enum PrevMode {
     TwoByte,
     /// `prev_input` came from the 1+3-byte loop (every lead is in `0xE1..=0xEC, 0xEE..=0xEF`).
     ThreeByte,
+    /// `prev_input` came from the 1+4-byte loop (every lead is in `0xF0..=0xF3`).
+    FourByte,
     /// `prev_input` came from the general loop and ended in an incomplete sequence.
     General,
 }
@@ -433,6 +461,19 @@ unsafe fn load4<V: Utf8Vector>(ptr: *const u8) -> [V; 4] {
     let l = V::LANES;
     // SAFETY: forwarded from the caller.
     unsafe { [V::load(ptr), V::load(ptr.add(l)), V::load(ptr.add(2 * l)), V::load(ptr.add(3 * l))] }
+}
+
+/// Store four consecutive vectors to `ptr`.
+#[inline(always)]
+unsafe fn store4<V: Utf8Vector>(v: [V; 4], ptr: *mut u8) {
+    let l = V::LANES;
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        v[0].store(ptr);
+        v[1].store(ptr.add(l));
+        v[2].store(ptr.add(2 * l));
+        v[3].store(ptr.add(3 * l));
+    }
 }
 
 /// Non-zero bytes mark errors in `input`, updating `prev_b1` in place.
@@ -573,6 +614,56 @@ unsafe fn check_three_byte_block<V: Utf8Vector>(v: [V; 4], c0: V, prev_3: &mut V
         let bad_pairs = e0.or(e1).or(e2.or(e3));
         *err = err.or(bad_leads.or(bad_pairs));
         *prev_3 = t3;
+    }
+}
+
+/// Validate one 4-vector block under the 1+4-byte fast path (e.g. emoji and Planes 1–3,
+/// `U+10000..=U+3FFFF`, zero table lookups): every byte `>= 0xC0` must be `0xF0`,
+/// `is_cont` must equal `prev1(lead) | prev2(lead) | prev3(lead)`, and every byte right
+/// after `0xF0` (`prev1(lead)`) must be `>= 0x90` (forbidding overlong `F0 80..8F`).
+#[inline(always)]
+unsafe fn check_four_byte_block<V: Utf8Vector>(
+    v: [V; 4],
+    c0: V,
+    f0: V,
+    x90: V,
+    prev_4: &mut V,
+    err: &mut V,
+) {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        let l0 = v[0].eq(f0);
+        let l1 = v[1].eq(f0);
+        let l2 = v[2].eq(f0);
+        let l3 = v[3].eq(f0);
+
+        let b0 = v[0].ge(c0).xor(l0);
+        let b1 = v[1].ge(c0).xor(l1);
+        let b2 = v[2].ge(c0).xor(l2);
+        let b3 = v[3].ge(c0).xor(l3);
+
+        let p1_0 = l0.prev::<1>(*prev_4);
+        let p1_1 = l1.prev::<1>(l0);
+        let p1_2 = l2.prev::<1>(l1);
+        let p1_3 = l3.prev::<1>(l2);
+
+        let e0 = p1_0.or(l0.prev::<2>(*prev_4)).or(l0.prev::<3>(*prev_4)).xor(v[0].is_cont());
+        let e1 = p1_1.or(l1.prev::<2>(l0)).or(l1.prev::<3>(l0)).xor(v[1].is_cont());
+        let e2 = p1_2.or(l2.prev::<2>(l1)).or(l2.prev::<3>(l1)).xor(v[2].is_cont());
+        let e3 = p1_3.or(l3.prev::<2>(l2)).or(l3.prev::<3>(l2)).xor(v[3].is_cont());
+
+        // Every byte right after `0xF0` (`p1`) must be `>= 0x90` (forbidding overlong
+        // `F0 80..8F`). `x90 -| v` is non-zero iff `v < 0x90`.
+        let o0 = p1_0.and(x90.saturating_sub(v[0]));
+        let o1 = p1_1.and(x90.saturating_sub(v[1]));
+        let o2 = p1_2.and(x90.saturating_sub(v[2]));
+        let o3 = p1_3.and(x90.saturating_sub(v[3]));
+
+        let bad_leads = b0.or(b1).or(b2.or(b3));
+        let bad_conts = e0.or(e1).or(e2.or(e3));
+        let bad_f0 = o0.or(o1).or(o2.or(o3));
+        *err = err.or(bad_leads.or(bad_conts).or(bad_f0));
+        *prev_4 = l3;
     }
 }
 
@@ -736,6 +827,62 @@ pub(crate) unsafe fn run_three_byte_inline<V: Utf8Vector>(
     }
 }
 
+/// Run a 1+4-byte fast path (e.g. emoji) starting with already-loaded block `first` at
+/// `*offset`. Returns `true` if the run reached EOF cleanly; returns `false` if block 0 or
+/// a subsequent chunk failed (leaving `*offset` at the start of the failing chunk).
+///
+/// # Safety
+/// `ptr` must be valid for reading `len` bytes, `*offset + 4 * LANES <= len`, and the CPU
+/// must support the backend `V`.
+#[inline(always)]
+pub(crate) unsafe fn run_four_byte_inline<V: Utf8Vector>(
+    ptr: *const u8,
+    len: usize,
+    offset: &mut usize,
+    first: [V; 4],
+    prev_input: &mut V,
+    prev_clean: bool,
+) -> bool {
+    let block = 4 * V::LANES;
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        let zero = V::splat(0);
+        let c0 = V::splat(0xC0);
+        let f0 = V::splat(0xF0);
+        let x90 = V::splat(0x90);
+        let mut prev_4 = if prev_clean { zero } else { prev_input.eq(f0) };
+        let mut err = zero;
+
+        // Probe block 0 first so mixed text falls back immediately without rewinding.
+        check_four_byte_block(first, c0, f0, x90, &mut prev_4, &mut err);
+        if err.any() {
+            return false;
+        }
+        let mut last_v3 = first[3];
+        *offset += block;
+        *prev_input = last_v3;
+
+        while *offset + block <= len {
+            let chunk_start = *offset;
+            let chunk_end = chunk_start + RUN_FAST * block;
+            let mut cur_off = chunk_start;
+            err = zero;
+            while cur_off < chunk_end && cur_off + block <= len {
+                let next = load4::<V>(ptr.add(cur_off));
+                last_v3 = next[3];
+                check_four_byte_block(next, c0, f0, x90, &mut prev_4, &mut err);
+                cur_off += block;
+            }
+            if err.any() {
+                return false;
+            }
+            *offset = cur_off;
+            *prev_input = last_v3;
+        }
+        true
+    }
+}
+
 /// Run up to `blocks` blocks of general Keiser–Lemire validation with all tables pinned
 /// in registers. Returns `Some(start)` on error, or `None` after updating `*offset` and
 /// `*prev_input`.
@@ -842,22 +989,34 @@ pub(crate) unsafe fn find_error_non_ascii<V: Utf8Vector>(
                     BlockKind::TwoByte
                         if prev_mode == PrevMode::Clean || prev_mode == PrevMode::TwoByte =>
                     {
-                        Some((PrevMode::TwoByte, true))
+                        Some(PrevMode::TwoByte)
                     }
                     BlockKind::ThreeByte
                         if prev_mode == PrevMode::Clean || prev_mode == PrevMode::ThreeByte =>
                     {
-                        Some((PrevMode::ThreeByte, false))
+                        Some(PrevMode::ThreeByte)
+                    }
+                    BlockKind::General
+                        if prev_mode == PrevMode::Clean || prev_mode == PrevMode::FourByte =>
+                    {
+                        Some(PrevMode::FourByte)
                     }
                     _ => None,
                 };
-                if let Some((next_mode, is_two)) = tier {
+                if let Some(next_mode) = tier {
                     let before = offset;
                     let clean = prev_mode == PrevMode::Clean;
-                    let finished = if is_two {
-                        V::dispatch_two_byte(ptr, len, &mut offset, v, &mut prev_input, clean)
-                    } else {
-                        V::dispatch_three_byte(ptr, len, &mut offset, v, &mut prev_input, clean)
+                    let finished = match next_mode {
+                        PrevMode::TwoByte => {
+                            V::dispatch_two_byte(ptr, len, &mut offset, v, &mut prev_input, clean)
+                        }
+                        PrevMode::ThreeByte => {
+                            V::dispatch_three_byte(ptr, len, &mut offset, v, &mut prev_input, clean)
+                        }
+                        PrevMode::FourByte => {
+                            V::dispatch_four_byte(ptr, len, &mut offset, v, &mut prev_input, clean)
+                        }
+                        PrevMode::Clean | PrevMode::General => unreachable!(),
                     };
                     if finished {
                         prev_incomplete = prev_input.saturating_sub(max_complete);
@@ -1155,102 +1314,196 @@ unsafe fn pinpoint_error<V: Utf8Vector>(
     }
 }
 
-/// Pinpoint the first failing vector inside a single 4-vector block `[pos, pos + 4*LANES)`.
+/// Validate and speculatively copy `ptr[pos..]` into `out_ptr[out_len..]` in a single
+/// pass (no second read of valid bytes), batching 4 blocks per horizontal error check so
+/// sparse errors run at full streaming validation speed.
+///
+/// Updates `*pos` to the byte position of the first detected error (within 3 bytes, or
+/// into the `< block` tail) and `*out_len` to match the already-copied prefix
+/// `ptr[span_start..*pos]`. Caller must guarantee `out_ptr` has capacity for at least
+/// `len - *pos` bytes starting at `*out_len`.
 #[inline(always)]
-unsafe fn pinpoint_in_block<V: Utf8Vector>(
-    tables: &Tables<V>,
-    ptr: *const u8,
-    mut pos: usize,
-    end: usize,
-    mut prev_input: V,
-    mut prev_b1: V,
-) -> usize {
-    // SAFETY: forwarded from the caller.
-    unsafe {
-        while pos + V::LANES <= end {
-            let v = V::load(ptr.add(pos));
-            let mut next_b1 = prev_b1;
-            let err = check_vector(tables, v, prev_input, &mut next_b1);
-            if err.any() {
-                return pos + err.first_nonzero();
-            }
-            prev_input = v;
-            prev_b1 = next_b1;
-            pos += V::LANES;
-        }
-        pos
-    }
-}
-
-/// Advance `pos` in sparse-error mode (4 blocks per horizontal error check), stopping at
-/// the exact failing byte (within 3 bytes) or the final `< block` tail.
-#[inline(always)]
-unsafe fn advance_sparse<V: Utf8Vector>(
+unsafe fn copy_and_validate_sparse<V: Utf8Vector>(
     tables: &Tables<V>,
     ptr: *const u8,
     len: usize,
-    mut pos: usize,
-) -> usize {
+    pos: &mut usize,
+    out_ptr: *mut u8,
+    out_len: &mut usize,
+) {
     let block = 4 * V::LANES;
-    // SAFETY: forwarded from the caller.
+    // SAFETY: forwarded from the caller; every load is bounded by `len` and every store
+    // stays within `out_ptr[*out_len + (len - *pos)]`.
     unsafe {
         let zero = V::splat(0);
+        let init_b1 = V::splat(TOO_LONG);
         let mut prev_input = zero;
-        let mut prev_b1 = V::splat(TOO_LONG);
-        while pos + 4 * block <= len {
+        let mut prev_b1 = init_b1;
+        let mut p = *pos;
+        let mut o = *out_len;
+
+        // 4 blocks per horizontal check: speculatively write each block right after
+        // loading it while registers are hot, then check `e0 | e1 | e2 | e3` once.
+        while p + 4 * block <= len {
+            let b0 = load4::<V>(ptr.add(p));
+            store4(b0, out_ptr.add(o));
             let (mut p0_in, mut p0_b1, mut e0) = (prev_input, prev_b1, zero);
-            check_general_block(tables, load4::<V>(ptr.add(pos)), &mut p0_in, &mut p0_b1, &mut e0);
+            check_general_block(tables, b0, &mut p0_in, &mut p0_b1, &mut e0);
+
+            let b1 = load4::<V>(ptr.add(p + block));
+            store4(b1, out_ptr.add(o + block));
             let (mut p1_in, mut p1_b1, mut e1) = (p0_in, p0_b1, zero);
-            check_general_block(
-                tables,
-                load4::<V>(ptr.add(pos + block)),
-                &mut p1_in,
-                &mut p1_b1,
-                &mut e1,
-            );
+            check_general_block(tables, b1, &mut p1_in, &mut p1_b1, &mut e1);
+
+            let b2 = load4::<V>(ptr.add(p + 2 * block));
+            store4(b2, out_ptr.add(o + 2 * block));
             let (mut p2_in, mut p2_b1, mut e2) = (p1_in, p1_b1, zero);
-            check_general_block(
-                tables,
-                load4::<V>(ptr.add(pos + 2 * block)),
-                &mut p2_in,
-                &mut p2_b1,
-                &mut e2,
-            );
+            check_general_block(tables, b2, &mut p2_in, &mut p2_b1, &mut e2);
+
+            let b3 = load4::<V>(ptr.add(p + 3 * block));
+            store4(b3, out_ptr.add(o + 3 * block));
             let (mut p3_in, mut p3_b1, mut e3) = (p2_in, p2_b1, zero);
-            check_general_block(
-                tables,
-                load4::<V>(ptr.add(pos + 3 * block)),
-                &mut p3_in,
-                &mut p3_b1,
-                &mut e3,
-            );
+            check_general_block(tables, b3, &mut p3_in, &mut p3_b1, &mut e3);
+
             if e0.or(e1).or(e2.or(e3)).any() {
-                let (start, p_in, p_b1) = if e0.any() {
-                    (pos, prev_input, prev_b1)
+                let (off, v_in, v_b1) = if e0.any() {
+                    (0, prev_input, prev_b1)
                 } else if e1.any() {
-                    (pos + block, p0_in, p0_b1)
+                    (block, p0_in, p0_b1)
                 } else if e2.any() {
-                    (pos + 2 * block, p1_in, p1_b1)
+                    (2 * block, p1_in, p1_b1)
                 } else {
-                    (pos + 3 * block, p2_in, p2_b1)
+                    (3 * block, p2_in, p2_b1)
                 };
-                return pinpoint_in_block(tables, ptr, start, start + block, p_in, p_b1);
+                let start = p + off;
+                let mut v_p = start;
+                let mut cur_in = v_in;
+                let mut cur_b1 = v_b1;
+                while v_p + V::LANES <= start + block {
+                    let vec = V::load(ptr.add(v_p));
+                    let mut nb1 = cur_b1;
+                    let ve = check_vector(tables, vec, cur_in, &mut nb1);
+                    if ve.any() {
+                        *pos = v_p + ve.first_nonzero();
+                        *out_len = o + 4 * block;
+                        return;
+                    }
+                    cur_in = vec;
+                    cur_b1 = nb1;
+                    v_p += V::LANES;
+                }
+                *pos = start + block;
+                *out_len = o + 4 * block;
+                return;
             }
             prev_input = p3_in;
             prev_b1 = p3_b1;
-            pos += 4 * block;
+            p += 4 * block;
+            o += 4 * block;
         }
-        while pos + block <= len {
+
+        while p + block <= len {
+            let b0 = load4::<V>(ptr.add(p));
+            store4(b0, out_ptr.add(o));
             let (mut p0_in, mut p0_b1, mut e0) = (prev_input, prev_b1, zero);
-            check_general_block(tables, load4::<V>(ptr.add(pos)), &mut p0_in, &mut p0_b1, &mut e0);
+            check_general_block(tables, b0, &mut p0_in, &mut p0_b1, &mut e0);
             if e0.any() {
-                return pinpoint_in_block(tables, ptr, pos, pos + block, prev_input, prev_b1);
+                let mut v_p = p;
+                let mut cur_in = prev_input;
+                let mut cur_b1 = prev_b1;
+                while v_p + V::LANES <= p + block {
+                    let vec = V::load(ptr.add(v_p));
+                    let mut nb1 = cur_b1;
+                    let ve = check_vector(tables, vec, cur_in, &mut nb1);
+                    if ve.any() {
+                        *pos = v_p + ve.first_nonzero();
+                        *out_len = o + block;
+                        return;
+                    }
+                    cur_in = vec;
+                    cur_b1 = nb1;
+                    v_p += V::LANES;
+                }
+                *pos = p + block;
+                *out_len = o + block;
+                return;
             }
             prev_input = p0_in;
             prev_b1 = p0_b1;
-            pos += block;
+            p += block;
+            o += block;
         }
-        pos
+
+        *pos = p;
+        *out_len = o;
+    }
+}
+
+/// Validate and speculatively copy in dense-error mode, one vector at a time.
+///
+/// Each vector is validated and stored in a single pass with zero wasted work past the
+/// failing vector (crucial when errors occur every ~64 bytes).
+#[inline(always)]
+unsafe fn copy_and_validate_dense<V: Utf8Vector>(
+    tables: &Tables<V>,
+    ptr: *const u8,
+    len: usize,
+    pos: &mut usize,
+    out_ptr: *mut u8,
+    out_len: &mut usize,
+) {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        let mut prev_input = V::splat(0);
+        let mut prev_b1 = V::splat(TOO_LONG);
+        let mut p = *pos;
+        let mut o = *out_len;
+
+        while p + V::LANES <= len {
+            let vec = V::load(ptr.add(p));
+            vec.store(out_ptr.add(o));
+            let mut nb1 = prev_b1;
+            let ve = check_vector(tables, vec, prev_input, &mut nb1);
+            if ve.any() {
+                *pos = p + ve.first_nonzero();
+                *out_len = o + V::LANES;
+                return;
+            }
+            prev_input = vec;
+            prev_b1 = nb1;
+            p += V::LANES;
+            o += V::LANES;
+        }
+
+        *pos = p;
+        *out_len = o;
+    }
+}
+
+/// Fast path when `err_pos` is a single invalid byte (`0x80..=0xC1` or `0xF5..=0xFF`, e.g.
+/// `0xFF`, stray continuation, or overlong 2-byte lead) sitting on a valid UTF-8 boundary
+/// (the byte right before it is ASCII or does not start an incomplete sequence).
+///
+/// Avoids the backward continuation scan and the scalar decoder loop for the common
+/// single-byte corruption case, while falling back to `scan_scalar_until_error` for every
+/// multi-byte or boundary-straddling error so WHATWG maximal-subpart rules stay exact.
+#[inline(always)]
+unsafe fn try_fast_single_byte_error(
+    ptr: *const u8,
+    span_start: usize,
+    err_pos: usize,
+) -> Option<usize> {
+    // SAFETY: `span_start <= err_pos < len`.
+    unsafe {
+        let b = *ptr.add(err_pos);
+        // Only bytes that can NEVER be part of a valid sequence as a lead byte, and only
+        // when `err_pos` cannot be a continuation of an incomplete sequence before it.
+        if (b >= 0xF5 || b == 0xC0 || b == 0xC1)
+            && (err_pos == span_start || *ptr.add(err_pos - 1) < 0x80)
+        {
+            return Some(err_pos);
+        }
+        None
     }
 }
 
@@ -1270,7 +1523,7 @@ unsafe fn copy_span(sp: *const u8, dst: *mut u8, n: usize) {
 
 /// Streaming SIMD lossy UTF-8 decoder: given `first_block` (an offset before the first
 /// error such that every sequence ending before `first_block` is valid), pinpoints the
-/// first error with SIMD and builds the replacement string in one streaming pass.
+/// first error with SIMD and builds the replacement string in a fused single-read pass.
 ///
 /// # Safety
 /// The CPU must support the backend `V`.
@@ -1290,8 +1543,6 @@ pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
     // bounded against `len`, and `out` is always reserved before writing past `out_len`.
     unsafe {
         let tables = Tables::<V>::new();
-        let zero = V::splat(0);
-        let init_b1 = V::splat(TOO_LONG);
 
         let first_err = pinpoint_error(&tables, bytes, first_block.min(len), 0);
         let Err((first_at, first_len)) = first_err else {
@@ -1318,11 +1569,31 @@ pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
             }
 
             let span_start = pos;
-            pos = if dense {
-                pinpoint_in_block(&tables, ptr, pos, len, zero, init_b1)
+            let out_span_start = out_len;
+            if dense {
+                copy_and_validate_dense(&tables, ptr, len, &mut pos, out_ptr, &mut out_len);
             } else {
-                advance_sparse(&tables, ptr, len, pos)
-            };
+                copy_and_validate_sparse(&tables, ptr, len, &mut pos, out_ptr, &mut out_len);
+            }
+
+            // `copied_end` is the exact input byte offset already written to `out_ptr`.
+            let copied_end = span_start + (out_len - out_span_start);
+
+            // Fast path for a single invalid byte preceded by ASCII (or start of span):
+            // the SIMD check already verified `span_start..pos` and already copied it.
+            if pos < len
+                && pos < copied_end
+                && let Some(err_at) = try_fast_single_byte_error(ptr, span_start, pos)
+            {
+                out_len = out_span_start + (err_at - span_start);
+                *out_ptr.add(out_len) = 0xEF;
+                *out_ptr.add(out_len + 1) = 0xBF;
+                *out_ptr.add(out_len + 2) = 0xBD;
+                out_len += 3;
+                dense = (err_at - span_start) < 256;
+                pos = err_at + 1;
+                continue;
+            }
 
             // Rewind `pos` to the start of the character containing `pos - 1` (at most 3
             // bytes), so any error detected on a trailing byte starts on its lead byte.
@@ -1336,20 +1607,32 @@ pub(crate) unsafe fn to_well_formed_streaming<V: Utf8Vector>(
 
             match scan_scalar_until_error(bytes, pos) {
                 Ok(()) => {
-                    let valid_span = len - span_start;
-                    copy_span(ptr.add(span_start), out_ptr.add(out_len), valid_span);
-                    out.set_len(out_len + valid_span);
+                    if len > copied_end {
+                        copy_span(ptr.add(copied_end), out_ptr.add(out_len), len - copied_end);
+                        out_len += len - copied_end;
+                    } else {
+                        out_len = out_span_start + (len - span_start);
+                    }
+                    out.set_len(out_len);
                     return alloc::string::String::from_utf8_unchecked(out);
                 }
                 Err((err_at, err_len)) => {
-                    let valid_span = err_at - span_start;
-                    copy_span(ptr.add(span_start), out_ptr.add(out_len), valid_span);
-                    out_len += valid_span;
+                    if err_at >= copied_end {
+                        let tail = err_at - copied_end;
+                        if tail > 0 {
+                            copy_span(ptr.add(copied_end), out_ptr.add(out_len), tail);
+                            out_len += tail;
+                        }
+                    } else {
+                        // Speculative copy wrote past `err_at` (within the failing block or
+                        // multi-byte sequence); simply set `out_len` to `err_at`.
+                        out_len = out_span_start + (err_at - span_start);
+                    }
                     *out_ptr.add(out_len) = 0xEF;
                     *out_ptr.add(out_len + 1) = 0xBF;
                     *out_ptr.add(out_len + 2) = 0xBD;
                     out_len += 3;
-                    dense = valid_span < 256;
+                    dense = (err_at - span_start) < 256;
                     let Some(invalid) = err_len else {
                         break;
                     };

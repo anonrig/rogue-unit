@@ -34,6 +34,11 @@ impl Utf8Vector for u8x16 {
         Self::from_array(unsafe { ptr.cast::<[u8; 16]>().read_unaligned() })
     }
     #[inline(always)]
+    unsafe fn store(self, ptr: *mut u8) {
+        // SAFETY: see the top of the file.
+        unsafe { ptr.cast::<[u8; 16]>().write_unaligned(self.to_array()) }
+    }
+    #[inline(always)]
     unsafe fn load_tail(ptr: *const u8, offset: usize, len: usize) -> Self {
         // SAFETY: see the top of the file; `0 < len - offset < 16`.
         Self::from_array(unsafe { load_short_padded::<16>(ptr.add(offset), len - offset) })
@@ -107,6 +112,10 @@ impl Utf8Vector for u8x16 {
     #[inline(always)]
     unsafe fn ge(self, other: Self) -> Self {
         self.simd_ge(other).to_simd().cast()
+    }
+    #[inline(always)]
+    unsafe fn eq(self, other: Self) -> Self {
+        self.simd_eq(other).to_simd().cast()
     }
     #[inline(always)]
     unsafe fn is_cont(self) -> Self {
@@ -223,6 +232,10 @@ impl Utf16Vector for u16x8 {
     unsafe fn store(self, ptr: *mut u16) {
         // SAFETY: see the top of the file.
         unsafe { ptr.cast::<[u16; 8]>().write_unaligned(self.to_array()) }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate(self) -> bool {
+        (self - Self::splat(0xD800)).simd_lt(Self::splat(0x0800)).any()
     }
     #[inline(always)]
     unsafe fn any_surrogate4(vecs: &[Self; 4]) -> bool {

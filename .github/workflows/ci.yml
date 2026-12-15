@@ -130,22 +130,22 @@ jobs:
       - name: Check for native AVX-512 or install Intel SDE
         id: cpu
         run: |
-          if grep -qw avx512f /proc/cpuinfo && grep -qw avx512bw /proc/cpuinfo; then
+          if grep -qw avx512f /proc/cpuinfo && grep -qw avx512bw /proc/cpuinfo && grep -qw avx512_vbmi /proc/cpuinfo; then
             echo "native=true" >> "$GITHUB_OUTPUT"
-            echo "Runner has native AVX-512F + AVX-512BW"
+            echo "Runner has native AVX-512F + AVX-512BW + AVX-512VBMI"
           else
             echo "native=false" >> "$GITHUB_OUTPUT"
             curl -fsSL -o /tmp/sde.tar.xz "$SDE_URL"
             echo "$SDE_SHA256  /tmp/sde.tar.xz" | sha256sum -c -
             mkdir -p /tmp/sde
             tar -xJf /tmp/sde.tar.xz -C /tmp/sde --strip-components=1
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/sde/sde64 -skx --" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/sde/sde64 -icx --" >> "$GITHUB_ENV"
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test AVX-512 runtime detection (conformance)
+      - name: Test AVX-512 + VBMI runtime detection (conformance)
         run: cargo test -p rogue-unit --lib --test conformance --target x86_64-unknown-linux-gnu
-      - name: Test AVX-512 compile-time x86-64-v4
+      - name: Test AVX-512 baseline x86-64-v4 (conformance + differential)
         env:
           RUSTFLAGS: -D warnings -C target-cpu=x86-64-v4
         run: |
@@ -160,6 +160,13 @@ jobs:
               --skip utf8_every_sequence_up_to_3_bytes \
               --skip utf8_interesting_4_byte_sequences
           fi
+      - name: Test AVX-512 + VBMI compile-time icelake-server (conformance + random differential)
+        env:
+          RUSTFLAGS: -D warnings -C target-cpu=icelake-server
+        run: |
+          cargo test -p rogue-unit --lib --test conformance --no-default-features --target x86_64-unknown-linux-gnu
+          cargo test -p rogue-unit --test exhaustive --no-default-features --target x86_64-unknown-linux-gnu -- \
+            utf8_random_differential large_inputs
 
   wasm:
     name: WebAssembly (wasm32 SIMD128)

@@ -6,7 +6,7 @@
 //! `simd128` is enabled.
 
 use core::arch::wasm32::{
-    i8x16_add, i8x16_bitmask, i8x16_lt, i8x16_ne, i8x16_shuffle, i8x16_splat, i8x16_sub,
+    i8x16_add, i8x16_bitmask, i8x16_eq, i8x16_lt, i8x16_ne, i8x16_shuffle, i8x16_splat, i8x16_sub,
     i8x16_swizzle, i16x8_bitmask, i16x8_eq, i16x8_sub, u8x16_ge, u8x16_lt, u8x16_max, u8x16_min,
     u8x16_shr, u8x16_splat, u8x16_sub_sat, u16x8_extract_lane, u16x8_lt, u16x8_min,
     u16x8_replace_lane, u16x8_splat, v128, v128_and, v128_andnot, v128_any_true, v128_bitselect,
@@ -16,8 +16,8 @@ use core::arch::wasm32::{
 use crate::{
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
-        load_short_padded, locate_error_simd, run_general_inline, run_three_byte_inline,
-        run_two_byte_inline, to_well_formed_streaming,
+        load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
+        run_three_byte_inline, run_two_byte_inline, to_well_formed_streaming,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -51,6 +51,11 @@ impl Utf8Vector for U8x16 {
     unsafe fn load(ptr: *const u8) -> Self {
         // SAFETY: see the top of the file.
         Self(unsafe { v128_load(ptr.cast::<v128>()) })
+    }
+    #[inline(always)]
+    unsafe fn store(self, ptr: *mut u8) {
+        // SAFETY: see the top of the file.
+        unsafe { v128_store(ptr.cast::<v128>(), self.0) }
     }
     #[inline(always)]
     unsafe fn load_tail(ptr: *const u8, offset: usize, len: usize) -> Self {
@@ -132,6 +137,10 @@ impl Utf8Vector for U8x16 {
         Self(u8x16_ge(self.0, other.0))
     }
     #[inline(always)]
+    unsafe fn eq(self, other: Self) -> Self {
+        Self(i8x16_eq(self.0, other.0))
+    }
+    #[inline(always)]
     unsafe fn is_cont(self) -> Self {
         // Signed `i8 < -64` is exact for unsigned `0x80..=0xBF`.
         Self(i8x16_lt(self.0, i8x16_splat(-64)))
@@ -210,6 +219,18 @@ impl Utf8Vector for U8x16 {
         unsafe { wasm_run_three_byte(ptr, len, offset, first, prev_input, prev_clean) }
     }
     #[inline(always)]
+    unsafe fn dispatch_four_byte(
+        ptr: *const u8,
+        len: usize,
+        offset: &mut usize,
+        first: [Self; 4],
+        prev_input: &mut Self,
+        prev_clean: bool,
+    ) -> bool {
+        // SAFETY: see the top of the file.
+        unsafe { wasm_run_four_byte(ptr, len, offset, first, prev_input, prev_clean) }
+    }
+    #[inline(always)]
     unsafe fn dispatch_general(
         ptr: *const u8,
         len: usize,
@@ -254,6 +275,19 @@ unsafe fn wasm_run_three_byte(
 ) -> bool {
     // SAFETY: see the top of the file.
     unsafe { run_three_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
+}
+
+#[inline(never)]
+unsafe fn wasm_run_four_byte(
+    ptr: *const u8,
+    len: usize,
+    offset: &mut usize,
+    first: [U8x16; 4],
+    prev_input: &mut U8x16,
+    prev_clean: bool,
+) -> bool {
+    // SAFETY: see the top of the file.
+    unsafe { run_four_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
 }
 
 #[inline(never)]
@@ -349,6 +383,11 @@ impl Utf16Vector for U16x8 {
     unsafe fn store(self, ptr: *mut u16) {
         // SAFETY: see the top of the file.
         unsafe { v128_store(ptr.cast::<v128>(), self.0) }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate(self) -> bool {
+        let s = i16x8_sub(self.0, u16x8_splat(0xD800));
+        v128_any_true(u16x8_lt(s, u16x8_splat(0x0800)))
     }
     #[inline(always)]
     unsafe fn any_surrogate4(vecs: &[Self; 4]) -> bool {
