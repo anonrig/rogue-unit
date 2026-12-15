@@ -36,10 +36,11 @@ use crate::{
 // validity.
 
 /// Shuffle indices for zero-padding a `1..=15`-byte tail from an overlapping 16-byte load:
-/// `vshuf.b` outputs `0` whenever bits 5..7 of the index byte are non-zero (`0x80`).
+/// `lsx_vshuf_b(zero, raw, idx)` selects `raw[i]` for `0..16` and `zero[0] = 0` for `16`,
+/// working identically on both LA64 v1.0 and v1.1 (without relying on out-of-range zeroing).
 static TAIL_SHUFFLE: [u8; 32] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    16, 16, 16, 16, 16, 16,
 ];
 
 /// `m128i` holding 16 bytes, for UTF-8 under `loongarch64` LSX.
@@ -188,13 +189,14 @@ impl Utf8Vector for U8x16 {
     }
     #[inline(always)]
     unsafe fn is_cjk_lead(self) -> Self {
-        // `lsx_vshuf_b(0, table, self - 0xE0)` returns `table[i]` for `0xE0..=0xEF` and
-        // `0` for every other byte (`>= 16`).
+        // Mask with `(self & 0xF0) == 0xE0` so this is exact on both LA64 v1.0 (`idx & 0x1F`)
+        // and LA64 v1.1 (`idx >= 64 -> 0`).
         // SAFETY: see above.
         unsafe {
+            let is_e = lsx_vseq_b(lsx_vand_v(self.0, Self::splat(0xF0).0), Self::splat(0xE0).0);
             let tbl = Self::table(&CJK_LEAD_TABLE);
-            let idx = lsx_vsub_b(self.0, lsx_vreplgr2vr_b(i32::from(0xE0u8.cast_signed())));
-            Self(lsx_vshuf_b(lsx_vreplgr2vr_b(0), tbl.0, idx))
+            let idx = lsx_vsub_b(self.0, Self::splat(0xE0).0);
+            Self(lsx_vand_v(is_e, lsx_vshuf_b(lsx_vreplgr2vr_b(0), tbl.0, idx)))
         }
     }
     #[inline(always)]
