@@ -5,33 +5,33 @@
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
-    __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi8, _mm256_alignr_epi8, _mm256_and_si256,
-    _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
-    _mm256_cmpeq_epi16, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_min_epu8,
-    _mm256_min_epu16, _mm256_movemask_epi8, _mm256_or_si256, _mm256_packs_epi16,
-    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_epi16, _mm256_set1_epi8,
-    _mm256_set1_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
-    _mm256_storeu_si256, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_subs_epu8, _mm256_subs_epu16,
-    _mm256_testz_si256, _mm256_xor_si256,
+    __m128i, __m256i, _mm_loadu_si128, _mm_shuffle_epi8, _mm256_add_epi8, _mm256_alignr_epi8,
+    _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
+    _mm256_cmpeq_epi8, _mm256_cmpeq_epi16, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_max_epu8,
+    _mm256_min_epu8, _mm256_min_epu16, _mm256_movemask_epi8, _mm256_or_si256, _mm256_packs_epi16,
+    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_epi16, _mm256_set_m128i,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_subs_epu8,
+    _mm256_subs_epu16, _mm256_testz_si256, _mm256_xor_si256, _mm256_zextsi128_si256,
 };
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi8, _mm256_alignr_epi8, _mm256_and_si256,
-    _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
-    _mm256_cmpeq_epi16, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_max_epu8, _mm256_min_epu8,
-    _mm256_min_epu16, _mm256_movemask_epi8, _mm256_or_si256, _mm256_packs_epi16,
-    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_epi16, _mm256_set1_epi8,
-    _mm256_set1_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
-    _mm256_storeu_si256, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_subs_epu8, _mm256_subs_epu16,
-    _mm256_testz_si256, _mm256_xor_si256,
+    __m128i, __m256i, _mm_loadu_si128, _mm_shuffle_epi8, _mm256_add_epi8, _mm256_alignr_epi8,
+    _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
+    _mm256_cmpeq_epi8, _mm256_cmpeq_epi16, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_max_epu8,
+    _mm256_min_epu8, _mm256_min_epu16, _mm256_movemask_epi8, _mm256_or_si256, _mm256_packs_epi16,
+    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_epi16, _mm256_set_m128i,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_subs_epu8,
+    _mm256_subs_epu16, _mm256_testz_si256, _mm256_xor_si256, _mm256_zextsi128_si256,
 };
 
 use crate::{
     arch::sse41,
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
-        load_short_padded, locate_error_simd, run_general_inline, run_three_byte_inline,
-        run_two_byte_inline, to_well_formed_streaming,
+        load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
+        run_three_byte_inline, run_two_byte_inline, to_well_formed_streaming,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -60,11 +60,32 @@ impl Utf8Vector for U8x32 {
         Self(unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) })
     }
     #[inline(always)]
+    unsafe fn store(self, ptr: *mut u8) {
+        // SAFETY: see above.
+        unsafe { _mm256_storeu_si256(ptr.cast::<__m256i>(), self.0) }
+    }
+    #[inline(always)]
     unsafe fn load_tail(ptr: *const u8, offset: usize, len: usize) -> Self {
-        // SAFETY: see above; `0 < len - offset < 32`.
+        let rem = len - offset;
+        // SAFETY: see above; `0 < rem < 32`. When `len >= 16`, construct the zero-padded
+        // 32-byte tail directly in registers with 128-bit `vpshufb` loads instead of
+        // copying through a stack array.
         unsafe {
-            let buf = load_short_padded::<32>(ptr.add(offset), len - offset);
-            Self(_mm256_loadu_si256(buf.as_ptr().cast::<__m256i>()))
+            if rem >= 16 {
+                let lo = _mm_loadu_si128(ptr.add(offset).cast::<__m128i>());
+                let hi_raw = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let idx =
+                    _mm_loadu_si128(sse41::TAIL_SHUFFLE.as_ptr().add(32 - rem).cast::<__m128i>());
+                Self(_mm256_set_m128i(_mm_shuffle_epi8(hi_raw, idx), lo))
+            } else if len >= 16 {
+                let raw = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let idx =
+                    _mm_loadu_si128(sse41::TAIL_SHUFFLE.as_ptr().add(16 - rem).cast::<__m128i>());
+                Self(_mm256_zextsi128_si256(_mm_shuffle_epi8(raw, idx)))
+            } else {
+                let buf = load_short_padded::<16>(ptr.add(offset), rem);
+                Self(_mm256_zextsi128_si256(_mm_loadu_si128(buf.as_ptr().cast::<__m128i>())))
+            }
         }
     }
     #[inline(always)]
@@ -145,6 +166,11 @@ impl Utf8Vector for U8x32 {
         // Unsigned `self >= other` iff `max_epu8(self, other) == self`.
         // SAFETY: see above.
         Self(unsafe { _mm256_cmpeq_epi8(_mm256_max_epu8(self.0, other.0), self.0) })
+    }
+    #[inline(always)]
+    unsafe fn eq(self, other: Self) -> Self {
+        // SAFETY: see above.
+        Self(unsafe { _mm256_cmpeq_epi8(self.0, other.0) })
     }
     #[inline(always)]
     unsafe fn is_cont(self) -> Self {
@@ -245,6 +271,18 @@ impl Utf8Vector for U8x32 {
         unsafe { avx2_run_three_byte(ptr, len, offset, first, prev_input, prev_clean) }
     }
     #[inline(always)]
+    unsafe fn dispatch_four_byte(
+        ptr: *const u8,
+        len: usize,
+        offset: &mut usize,
+        first: [Self; 4],
+        prev_input: &mut Self,
+        prev_clean: bool,
+    ) -> bool {
+        // SAFETY: see above.
+        unsafe { avx2_run_four_byte(ptr, len, offset, first, prev_input, prev_clean) }
+    }
+    #[inline(always)]
     unsafe fn dispatch_general(
         ptr: *const u8,
         len: usize,
@@ -292,6 +330,20 @@ unsafe fn avx2_run_three_byte(
 ) -> bool {
     // SAFETY: caller guarantees AVX2 support.
     unsafe { run_three_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn avx2_run_four_byte(
+    ptr: *const u8,
+    len: usize,
+    offset: &mut usize,
+    first: [U8x32; 4],
+    prev_input: &mut U8x32,
+    prev_clean: bool,
+) -> bool {
+    // SAFETY: caller guarantees AVX2 support.
+    unsafe { run_four_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
 }
 
 #[target_feature(enable = "avx2")]
@@ -411,6 +463,15 @@ impl Utf16Vector for U16x16 {
     unsafe fn store(self, ptr: *mut u16) {
         // SAFETY: see above.
         unsafe { _mm256_storeu_si256(ptr.cast::<__m256i>(), self.0) }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate(self) -> bool {
+        // SAFETY: see above.
+        unsafe {
+            let s = _mm256_sub_epi16(self.0, _mm256_set1_epi16(0xD800u16.cast_signed()));
+            let sat = _mm256_subs_epu16(_mm256_set1_epi16(0x0800), s);
+            _mm256_testz_si256(sat, sat) == 0
+        }
     }
     #[inline(always)]
     unsafe fn any_surrogate4(vecs: &[Self; 4]) -> bool {

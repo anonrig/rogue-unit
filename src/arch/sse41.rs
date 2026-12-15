@@ -24,8 +24,8 @@ use core::arch::x86_64::{
 use crate::{
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
-        load_short_padded, locate_error_simd, run_general_inline, run_three_byte_inline,
-        run_two_byte_inline, to_well_formed_streaming,
+        load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
+        run_three_byte_inline, run_two_byte_inline, to_well_formed_streaming,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -38,7 +38,7 @@ use crate::{
 /// Shuffle indices for zero-padding a `1..=15`-byte tail from an overlapping 16-byte load:
 /// `TAIL_SHUFFLE[16 - rem..32 - rem]` shifts the last `rem` bytes down to `0..rem` and fills
 /// `rem..16` with `0x00` (because `pshufb` outputs `0` whenever bit 7 of the index is set).
-static TAIL_SHUFFLE: [u8; 32] = [
+pub(crate) static TAIL_SHUFFLE: [u8; 32] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
     0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
 ];
@@ -60,6 +60,11 @@ impl Utf8Vector for U8x16 {
     unsafe fn load(ptr: *const u8) -> Self {
         // SAFETY: see above.
         Self(unsafe { _mm_loadu_si128(ptr.cast::<__m128i>()) })
+    }
+    #[inline(always)]
+    unsafe fn store(self, ptr: *mut u8) {
+        // SAFETY: see above.
+        unsafe { _mm_storeu_si128(ptr.cast::<__m128i>(), self.0) }
     }
     #[inline(always)]
     unsafe fn load_tail(ptr: *const u8, offset: usize, len: usize) -> Self {
@@ -149,6 +154,11 @@ impl Utf8Vector for U8x16 {
         // Unsigned `self >= other` iff `max_epu8(self, other) == self`.
         // SAFETY: see above.
         Self(unsafe { _mm_cmpeq_epi8(_mm_max_epu8(self.0, other.0), self.0) })
+    }
+    #[inline(always)]
+    unsafe fn eq(self, other: Self) -> Self {
+        // SAFETY: see above.
+        Self(unsafe { _mm_cmpeq_epi8(self.0, other.0) })
     }
     #[inline(always)]
     unsafe fn is_cont(self) -> Self {
@@ -248,6 +258,18 @@ impl Utf8Vector for U8x16 {
         unsafe { sse41_run_three_byte(ptr, len, offset, first, prev_input, prev_clean) }
     }
     #[inline(always)]
+    unsafe fn dispatch_four_byte(
+        ptr: *const u8,
+        len: usize,
+        offset: &mut usize,
+        first: [Self; 4],
+        prev_input: &mut Self,
+        prev_clean: bool,
+    ) -> bool {
+        // SAFETY: see above.
+        unsafe { sse41_run_four_byte(ptr, len, offset, first, prev_input, prev_clean) }
+    }
+    #[inline(always)]
     unsafe fn dispatch_general(
         ptr: *const u8,
         len: usize,
@@ -295,6 +317,20 @@ unsafe fn sse41_run_three_byte(
 ) -> bool {
     // SAFETY: caller guarantees SSE4.1 support.
     unsafe { run_three_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
+}
+
+#[target_feature(enable = "sse4.1")]
+#[inline(never)]
+unsafe fn sse41_run_four_byte(
+    ptr: *const u8,
+    len: usize,
+    offset: &mut usize,
+    first: [U8x16; 4],
+    prev_input: &mut U8x16,
+    prev_clean: bool,
+) -> bool {
+    // SAFETY: caller guarantees SSE4.1 support.
+    unsafe { run_four_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
 }
 
 #[target_feature(enable = "sse4.1")]
@@ -405,6 +441,15 @@ impl Utf16Vector for U16x8 {
     unsafe fn store(self, ptr: *mut u16) {
         // SAFETY: see above.
         unsafe { _mm_storeu_si128(ptr.cast::<__m128i>(), self.0) }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate(self) -> bool {
+        // SAFETY: see above.
+        unsafe {
+            let s = _mm_sub_epi16(self.0, _mm_set1_epi16(0xD800u16.cast_signed()));
+            let sat = _mm_subs_epu16(_mm_set1_epi16(0x0800), s);
+            _mm_testz_si128(sat, sat) == 0
+        }
     }
     #[inline(always)]
     unsafe fn any_surrogate4(vecs: &[Self; 4]) -> bool {

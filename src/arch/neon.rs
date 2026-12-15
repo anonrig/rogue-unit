@@ -6,19 +6,19 @@ use core::arch::aarch64::{
     uint8x16_t, uint16x8_t, vaddq_u8, vandq_u8, vandq_u16, vbicq_u8, vbicq_u16, vbslq_u16,
     vceqq_u8, vceqq_u16, vcgeq_u8, vcltq_s8, vcltzq_s8, vdupq_n_s8, vdupq_n_u8, vdupq_n_u16,
     veorq_u8, veorq_u16, vextq_u8, vextq_u16, vget_lane_u64, vgetq_lane_u8, vgetq_lane_u16,
-    vgetq_lane_u64, vld1q_u8, vld1q_u16, vmaxq_u8, vmaxvq_u8, vmaxvq_u32, vminq_u8, vminq_u16,
-    vminvq_u8, vminvq_u16, vmovn_u16, vorrq_u8, vorrq_u16, vpaddq_u8, vqsubq_u8, vqtbl1q_u8,
+    vgetq_lane_u64, vld1q_u8, vld1q_u16, vmaxq_u8, vmaxvq_u8, vminq_u8, vminq_u16, vminvq_u8,
+    vminvq_u16, vmovn_u16, vorrq_u8, vorrq_u16, vpaddq_u8, vpmaxq_u32, vqsubq_u8, vqtbl1q_u8,
     vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_u8_u16, vreinterpretq_u16_u8,
-    vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u64_u8, vsetq_lane_u8,
-    vsetq_lane_u16, vshrn_n_u16, vshrq_n_u8, vst1q_u16, vsubq_u8, vsubq_u16, vtstq_u8, vuzp2q_u8,
-    vzip1q_u8, vzip2q_u8,
+    vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
+    vsetq_lane_u8, vsetq_lane_u16, vshrn_n_u16, vshrq_n_u8, vst1q_u8, vst1q_u16, vsubq_u8,
+    vsubq_u16, vtstq_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
 };
 
 use crate::{
     utf8::simd::{
         BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
-        load_short_padded, locate_error_simd, run_general_inline, run_three_byte_inline,
-        run_two_byte_inline, to_well_formed_streaming,
+        load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
+        run_three_byte_inline, run_two_byte_inline, to_well_formed_streaming,
     },
     utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
@@ -42,6 +42,11 @@ impl Utf8Vector for uint8x16_t {
     unsafe fn load(ptr: *const u8) -> Self {
         // SAFETY: see the top of the file.
         unsafe { vld1q_u8(ptr) }
+    }
+    #[inline(always)]
+    unsafe fn store(self, ptr: *mut u8) {
+        // SAFETY: see the top of the file.
+        unsafe { vst1q_u8(ptr, self) }
     }
     #[inline(always)]
     unsafe fn load_tail(ptr: *const u8, offset: usize, len: usize) -> Self {
@@ -131,6 +136,11 @@ impl Utf8Vector for uint8x16_t {
         unsafe { vcgeq_u8(self, other) }
     }
     #[inline(always)]
+    unsafe fn eq(self, other: Self) -> Self {
+        // SAFETY: see the top of the file.
+        unsafe { vceqq_u8(self, other) }
+    }
+    #[inline(always)]
     unsafe fn is_cont(self) -> Self {
         // Signed `i8 < -64` is exact for unsigned `0x80..=0xBF`.
         // SAFETY: see the top of the file.
@@ -174,15 +184,24 @@ impl Utf8Vector for uint8x16_t {
     }
     #[inline(always)]
     unsafe fn is_ascii(self) -> bool {
-        // `cmlt #0` + 32-bit `umaxv.4s` is faster than 8-bit `umaxv.16b` on Apple cores.
+        // Pairwise `vpmaxq` + `fmov` avoids the 3-cycle horizontal `umaxv` latency on
+        // Apple Silicon and ARM Neoverse servers.
         // SAFETY: see the top of the file.
-        unsafe { vmaxvq_u32(vreinterpretq_u32_u8(vcltzq_s8(vreinterpretq_s8_u8(self)))) == 0 }
+        unsafe {
+            let neg = vcltzq_s8(vreinterpretq_s8_u8(self));
+            let pair = vpmaxq_u32(vreinterpretq_u32_u8(neg), vreinterpretq_u32_u8(neg));
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u32(pair)) == 0
+        }
     }
     #[inline(always)]
     unsafe fn any(self) -> bool {
-        // A 32-bit horizontal max is cheaper than an 8-bit one on Apple cores.
+        // `vpmaxq_u32` + `fmov` avoids LLVM's `cmtst.4s + addp.2d` / `umaxv` sequences and
+        // prevents mask re-canonicalization (`shl #7; cmlt #0`).
         // SAFETY: see the top of the file.
-        unsafe { vmaxvq_u32(vreinterpretq_u32_u8(self)) != 0 }
+        unsafe {
+            let u = vreinterpretq_u32_u8(self);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u32(vpmaxq_u32(u, u))) != 0
+        }
     }
     #[inline(always)]
     unsafe fn any_ge(self, thresh: u8) -> bool {
@@ -233,6 +252,18 @@ impl Utf8Vector for uint8x16_t {
         unsafe { neon_run_three_byte(ptr, len, offset, first, prev_input, prev_clean) }
     }
     #[inline(always)]
+    unsafe fn dispatch_four_byte(
+        ptr: *const u8,
+        len: usize,
+        offset: &mut usize,
+        first: [Self; 4],
+        prev_input: &mut Self,
+        prev_clean: bool,
+    ) -> bool {
+        // SAFETY: see the top of the file.
+        unsafe { neon_run_four_byte(ptr, len, offset, first, prev_input, prev_clean) }
+    }
+    #[inline(always)]
     unsafe fn dispatch_general(
         ptr: *const u8,
         len: usize,
@@ -277,6 +308,19 @@ unsafe fn neon_run_three_byte(
 ) -> bool {
     // SAFETY: see the top of the file.
     unsafe { run_three_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
+}
+
+#[inline(never)]
+unsafe fn neon_run_four_byte(
+    ptr: *const u8,
+    len: usize,
+    offset: &mut usize,
+    first: [uint8x16_t; 4],
+    prev_input: &mut uint8x16_t,
+    prev_clean: bool,
+) -> bool {
+    // SAFETY: see the top of the file.
+    unsafe { run_four_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
 }
 
 #[inline(never)]
@@ -345,9 +389,11 @@ impl Utf16Mask for uint8x16_t {
     }
     #[inline(always)]
     unsafe fn any(self) -> bool {
-        // A 32-bit horizontal max is cheaper than an 8-bit one on Apple cores.
         // SAFETY: see the top of the file.
-        unsafe { vmaxvq_u32(vreinterpretq_u32_u8(self)) != 0 }
+        unsafe {
+            let u = vreinterpretq_u32_u8(self);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u32(vpmaxq_u32(u, u))) != 0
+        }
     }
     #[inline(always)]
     unsafe fn lane0_set(self) -> bool {
@@ -411,6 +457,11 @@ impl Utf16Vector for U16x16 {
             vst1q_u16(ptr, self.lo);
             vst1q_u16(ptr.add(8), self.hi);
         }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate(self) -> bool {
+        // SAFETY: see the top of the file.
+        unsafe { vminvq_u8(vsubq_u8(self.high_bytes(), vdupq_n_u8(0xD8))) < 8 }
     }
     #[inline(always)]
     unsafe fn any_surrogate4(vecs: &[Self; 4]) -> bool {
@@ -513,7 +564,10 @@ impl Utf16Mask for uint16x8_t {
     #[inline(always)]
     unsafe fn any(self) -> bool {
         // SAFETY: see the top of the file.
-        unsafe { vmaxvq_u32(vreinterpretq_u32_u16(self)) != 0 }
+        unsafe {
+            let u = vreinterpretq_u32_u16(self);
+            vgetq_lane_u64::<0>(vreinterpretq_u64_u32(vpmaxq_u32(u, u))) != 0
+        }
     }
     #[inline(always)]
     unsafe fn lane0_set(self) -> bool {
@@ -547,6 +601,11 @@ impl Utf16Vector for U16x8 {
     unsafe fn store(self, ptr: *mut u16) {
         // SAFETY: see the top of the file.
         unsafe { vst1q_u16(ptr, self.0) }
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate(self) -> bool {
+        // SAFETY: see the top of the file.
+        unsafe { vminvq_u16(vsubq_u16(self.0, vdupq_n_u16(0xD800))) < 0x0800 }
     }
     #[inline(always)]
     unsafe fn any_surrogate4(vecs: &[Self; 4]) -> bool {
