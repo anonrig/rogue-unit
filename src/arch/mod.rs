@@ -1,22 +1,50 @@
 //! Backends and the dispatcher that picks one.
 //!
-//! | Backend    | Used on                                                            |
-//! |------------|--------------------------------------------------------------------|
-//! | `neon`     | AArch64 (always: NEON is part of the baseline)                     |
-//! | `avx2`     | x86-64 with AVX2, chosen at compile time or detected at run time   |
-//! | `portable` | other targets, with the nightly `portable-simd` feature            |
-//! | scalar     | everything else                                                    |
+//! | Backend   | Used on                                                                          |
+//! |-----------|----------------------------------------------------------------------------------|
+//! | `neon`    | little-endian AArch64 (always: NEON is part of the baseline)                     |
+//! | `avx512`  | x86-64 with AVX-512F + AVX-512BW, chosen at compile time or detected at run time |
+//! | `avx2`    | x86 / x86-64 with AVX2, chosen at compile time or detected at run time           |
+//! | `sse41`   | x86 / x86-64 with SSE4.1, chosen at compile time or detected at run time         |
+//! | `wasm`    | `wasm32` compiled with `-C target-feature=+simd128`                              |
+//! | `portable`| other targets (`powerpc64`, `s390x`, `loongarch64`, `riscv64`, etc.) with `portable-simd` |
+//! | scalar    | everything else                                                                  |
 //!
-//! The choice is made at compile time wherever possible, so on AArch64 (and x86-64 built
-//! with AVX2 enabled) the public functions call the SIMD code directly, with no
-//! indirection. Run-time detection costs one cached atomic load and a predictable branch.
+//! The choice is made at compile time wherever possible, so on AArch64, WebAssembly with
+//! SIMD128, and x86/x86-64 built with a target CPU enabled, the public functions call the
+//! SIMD code directly, with no indirection. Run-time detection costs one cached atomic load
+//! and a predictable branch.
 
-#[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(
+        target_feature = "avx2",
+        all(target_feature = "avx512f", target_feature = "avx512bw"),
+        feature = "std"
+    )
+))]
 pub(crate) mod avx2;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
+))]
+pub(crate) mod avx512;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 pub(crate) mod neon;
 #[cfg(feature = "portable-simd")]
 pub(crate) mod portable;
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(
+        target_feature = "sse4.1",
+        target_feature = "avx2",
+        all(target_feature = "avx512f", target_feature = "avx512bw"),
+        feature = "std"
+    )
+))]
+pub(crate) mod sse41;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) mod wasm;
 
 use crate::{utf8, utf16};
 
@@ -26,8 +54,14 @@ use crate::{utf8, utf16};
 pub enum Backend {
     /// AArch64 NEON.
     Neon,
-    /// x86-64 AVX2.
+    /// x86-64 AVX-512 (AVX-512F + AVX-512BW).
+    Avx512,
+    /// x86 / x86-64 AVX2.
     Avx2,
+    /// x86 / x86-64 SSE4.1 (includes SSSE3).
+    Sse41,
+    /// WebAssembly SIMD128 (`wasm32`).
+    WasmSimd128,
     /// The nightly `core::simd` API.
     Portable,
     /// No SIMD.
@@ -40,11 +74,40 @@ pub fn backend() -> Backend {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
     return Backend::Neon;
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return Backend::WasmSimd128;
+
     #[allow(unreachable_code)]
     {
-        #[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
+        ))]
+        if has_avx512() {
+            return Backend::Avx512;
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(
+                target_feature = "avx2",
+                all(target_feature = "avx512f", target_feature = "avx512bw"),
+                feature = "std"
+            )
+        ))]
         if has_avx2() {
             return Backend::Avx2;
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            any(
+                target_feature = "sse4.1",
+                target_feature = "avx2",
+                all(target_feature = "avx512f", target_feature = "avx512bw"),
+                feature = "std"
+            )
+        ))]
+        if has_sse41() {
+            return Backend::Sse41;
         }
         #[cfg(feature = "portable-simd")]
         return Backend::Portable;
@@ -53,8 +116,33 @@ pub fn backend() -> Backend {
     }
 }
 
+/// `true` if AVX-512F and AVX-512BW can be used. Compile-time `true` when both are enabled
+/// for the build.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
+))]
+#[inline(always)]
+pub(crate) fn has_avx512() -> bool {
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw"))]
+    {
+        true
+    }
+    #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]
+    {
+        std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw")
+    }
+}
+
 /// `true` if AVX2 can be used. Compile-time `true` when AVX2 is enabled for the build.
-#[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(
+        target_feature = "avx2",
+        all(target_feature = "avx512f", target_feature = "avx512bw"),
+        feature = "std"
+    )
+))]
 #[inline(always)]
 pub(crate) fn has_avx2() -> bool {
     #[cfg(target_feature = "avx2")]
@@ -67,17 +155,68 @@ pub(crate) fn has_avx2() -> bool {
     }
 }
 
+/// `true` if SSE4.1 can be used. Compile-time `true` when SSE4.1 is enabled for the build.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(
+        target_feature = "sse4.1",
+        target_feature = "avx2",
+        all(target_feature = "avx512f", target_feature = "avx512bw"),
+        feature = "std"
+    )
+))]
+#[inline(always)]
+pub(crate) fn has_sse41() -> bool {
+    #[cfg(target_feature = "sse4.1")]
+    {
+        true
+    }
+    #[cfg(not(target_feature = "sse4.1"))]
+    {
+        std::is_x86_feature_detected!("sse4.1")
+    }
+}
+
 /// Calls `$name` on the best available backend.
 macro_rules! call_best {
     ($name:ident $(::<$($c:ident),*>)? ($($arg:ident),*), scalar = $scalar:path) => {{
         #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
         return neon::$name $(::<$($c),*>)? ($($arg),*);
 
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        return wasm::$name $(::<$($c),*>)? ($($arg),*);
+
         #[allow(unreachable_code)]
         {
-            #[cfg(all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")))]
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
+            ))]
+            if has_avx512() {
+                return avx512::$name $(::<$($c),*>)? ($($arg),*);
+            }
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                any(
+                    target_feature = "avx2",
+                    all(target_feature = "avx512f", target_feature = "avx512bw"),
+                    feature = "std"
+                )
+            ))]
             if has_avx2() {
                 return avx2::$name $(::<$($c),*>)? ($($arg),*);
+            }
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                any(
+                    target_feature = "sse4.1",
+                    target_feature = "avx2",
+                    all(target_feature = "avx512f", target_feature = "avx512bw"),
+                    feature = "std"
+                )
+            ))]
+            if has_sse41() {
+                return sse41::$name $(::<$($c),*>)? ($($arg),*);
             }
             #[cfg(feature = "portable-simd")]
             return portable::$name $(::<$($c),*>)? ($($arg),*);
@@ -146,4 +285,63 @@ pub(crate) unsafe fn utf16_fix<const IN_PLACE: bool>(
     // SAFETY: each backend is only called where the CPU supports it; the pointer
     // requirements are forwarded from the caller.
     unsafe { call_best!(utf16_fix::<IN_PLACE>(src, dst, len, start), scalar = utf16::scalar::fix) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_matches_target_and_available() {
+        let active = backend();
+        let avail = crate::__private::available();
+        assert!(avail.iter().any(|x| x.name == "scalar"));
+
+        let active_name = match active {
+            Backend::Neon => "neon",
+            Backend::Avx512 => "avx512",
+            Backend::Avx2 => "avx2",
+            Backend::Sse41 => "sse4.1",
+            Backend::WasmSimd128 => "wasm-simd128",
+            Backend::Portable => "portable",
+            Backend::Scalar => "scalar",
+        };
+        assert!(
+            avail.iter().any(|x| x.name == active_name),
+            "backend() = {active:?} ({active_name}) not in __private::available()"
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        assert_eq!(active, Backend::Neon);
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        assert_eq!(active, Backend::WasmSimd128);
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw"
+        ))]
+        assert_eq!(active, Backend::Avx512);
+
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "avx2",
+            not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw"
+            )),
+            not(feature = "std")
+        ))]
+        assert_eq!(active, Backend::Avx2);
+
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse4.1",
+            not(target_feature = "avx2"),
+            not(feature = "std")
+        ))]
+        assert_eq!(active, Backend::Sse41);
+    }
 }

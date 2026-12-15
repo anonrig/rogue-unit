@@ -338,10 +338,13 @@ only from there.
 
 | Backend | Target | Selected |
 |---|---|---|
-| NEON | AArch64 (all Apple Silicon Macs, Linux/Windows on ARM) | at compile time (NEON is baseline) |
-| AVX2 | x86-64 | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
-| `core::simd` | any target, nightly only | `portable-simd` feature, on targets without the above |
-| scalar | everything else | fallback; UTF-16 uses SWAR (4 units per `u64`) |
+| NEON | AArch64 (AWS Graviton, Ampere, Nvidia Grace, Apple Silicon, Linux/Windows on ARM) | at compile time (NEON is baseline) |
+| AVX-512 | x86-64 with AVX-512F + AVX-512BW (`x86-64-v4`: Intel Xeon Skylake-X / Ice Lake / Sapphire Rapids / Granite Rapids, AMD EPYC Zen 4 / Zen 5) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
+| AVX2 | x86 / x86-64 (`x86-64-v3`: Intel Haswell+, AMD EPYC Zen 1–3) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
+| SSE4.1 | x86 / x86-64 (`x86-64-v2`: older Xeons, Intel Atoms, AVX-masked VMs) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
+| SIMD128 | WebAssembly (`wasm32`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` |
+| `core::simd` | any target (`powerpc64`/`powerpc64le`, `s390x`, `loongarch64`, `riscv64`, etc.), nightly only | `portable-simd` feature, on targets without the above |
+| scalar | everything else | fallback; UTF-16 uses endian-independent SWAR (4 units per `u64`) |
 
 The algorithms are written once, generic over small traits (`Utf8Vector`, and
 `Utf16Vector` with its `Utf16Mask`). Each backend implements them with its intrinsics in
@@ -388,27 +391,31 @@ cannot be inlined.
 
 ## Limitations
 
-- **SIMD backends:** NEON on little-endian AArch64, and AVX2 on x86-64.
-  - **x86-64 without AVX2** (pre-2013 CPUs, some low-power Atoms) uses the scalar fallback.
-    There is no SSE4.2 backend. AVX-512 isn't used either, even where available.
-  - **AArch64:** SVE isn't used (Apple Silicon doesn't have it anyway).
+- **SIMD backends:** NEON on little-endian AArch64, AVX-512 (`avx512f` + `avx512bw`),
+  AVX2 and SSE4.1 on x86/x86-64, and SIMD128 on `wasm32`.
+  - **x86/x86-64 without SSE4.1** (pre-2008 CPUs, or `no_std` builds without
+    `-C target-cpu=…`) uses the scalar fallback.
+  - **AArch64:** SVE/SVE2 isn't used (Rust `core::arch` has no stable SVE intrinsics yet).
+  - **PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), LoongArch (`loongarch64`) and
+    RISC-V (`riscv64`):** their `core::arch` SIMD intrinsics are still unstable in Rust.
+    On stable they use the endian-independent scalar/SWAR fallback; on nightly, enabling
+    `--features portable-simd` vectorizes them through LLVM (`core::simd`).
 - **Performance is tuned and measured on Apple Silicon only.** Every number in this README
   is from an M4 Pro.
-  - The AVX2 backend is *correct*: the whole test suite runs on it in CI on real x86-64
-    Linux hardware, and locally under Rosetta 2.
-  - But it has not been benchmarked or tuned on real x86 hardware. Rosetta timings say
-    nothing about native AVX2 performance, so none are reported.
-  - The ideas carry over directly (the AVX2 version processes 32 bytes or 16 code units
-    per instruction). Still, NEON-specific tricks like the de-interleaving `vld2q_u8` load
-    and `vmaxvq_u32` have no AVX2 equivalent in this code yet.
+  - The x86-64 (AVX-512, AVX2, SSE4.1) and WebAssembly SIMD128 backends are *correct*: the
+    full conformance, exhaustive and differential test suite runs on every one of them in
+    CI (real x86-64 Linux hardware for SSE4.1/AVX2, native or Intel SDE `-skx` for AVX-512,
+    and Node.js WASI for `wasm32` SIMD128).
+  - They have not yet been benchmarked or micro-tuned on native Xeon/EPYC/Graviton server
+    silicon; Rosetta timings say nothing about native x86 performance, so none are reported.
 - **The `core::simd` backend needs nightly Rust.** `std::simd` is unstable, and its API
   has changed between nightlies.
   - The dispatcher uses it only on targets without a hand-written backend (e.g.
-    WebAssembly SIMD128, RISC-V vectors via LLVM).
+    PowerPC AltiVec/VSX, IBM Z z/Vector, LoongArch LSX, RISC-V RVV via LLVM).
   - It can't use NEON's de-interleaving trick (`core::simd` has no portable `vld2`).
     See [the backend comparison](#backends-compared) for what that costs.
-- **Big-endian targets use the scalar code.** It is correct there (CI runs the tests on
-  big-endian PowerPC), but not vectorized.
+- **Big-endian targets use the scalar code on stable** (or `portable-simd` on nightly). It
+  is correct there (CI runs the tests on big-endian PowerPC under QEMU).
 - **UTF-16 means native-endian `&[u16]`.** That is what JavaScript engines, Java, Windows
   and `str::encode_utf16` use. There is no UTF-16LE/BE *byte* API: byte-swap first if your
   data is in the non-native order. (simdutf has both.)
@@ -457,13 +464,16 @@ cd fuzz && cargo +nightly fuzz run utf8      # or utf16
 | platform | backend | tested in CI |
 |---|---|---|
 | macOS on Apple Silicon | NEON | tests, clippy, nightly, benchmark build |
-| Linux on AArch64 | NEON | tests, clippy, benchmark build |
-| Linux on x86-64 with AVX2 | AVX2, detected at run time or enabled at compile time | tests, clippy, nightly, benchmark build, fuzzing |
-| x86-64 without AVX2, other little-endian targets | scalar (or `core::simd` on nightly) | tests, `no_std` clippy |
-| big-endian targets | scalar | tests on PowerPC under QEMU |
+| Linux on AArch64 (AWS Graviton, Ampere, Nvidia Grace, etc.) | NEON | tests, clippy, benchmark build |
+| Linux on x86-64 with AVX-512 (`x86-64-v4`: Xeon Skylake-X+, EPYC Zen 4+) | AVX-512F + AVX-512BW, detected at run time or enabled at compile time | tests (native or Intel SDE `-skx`), clippy |
+| Linux on x86-64 with AVX2 (`x86-64-v3`: Haswell+, Zen 1–3) | AVX2, detected at run time or enabled at compile time | tests, clippy, nightly, benchmark build, fuzzing |
+| Linux on x86-64 with SSE4.1 (`x86-64-v2`) | SSE4.1, detected at run time or enabled at compile time | tests, clippy, fuzzing |
+| Linux on x86 32-bit (`i686`) | AVX2 / SSE4.1, detected at run time or enabled at compile time | clippy |
+| WebAssembly (`wasm32` / WASI) | SIMD128 (`-C target-feature=+simd128`) or scalar | tests under Node.js WASI, clippy |
+| PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), LoongArch (`loongarch64`), RISC-V (`riscv64`) | scalar/SWAR on stable, `core::simd` on nightly (`portable-simd`) | big-endian PowerPC tests under QEMU |
 
 The library has no OS-specific code: it needs only `core` and `alloc`, plus `std` for
-run-time CPU detection on x86-64. Windows and other operating systems use the same
+run-time CPU detection on x86 / x86-64. Windows and other operating systems use the same
 backends but are not tested in CI.
 
 To test the Linux builds from a Mac, run the same commands in a container (Docker or
@@ -481,9 +491,12 @@ RUSTFLAGS="-C target-feature=+avx2" cargo test --target x86_64-apple-darwin
 ```
 
 CI (`.github/workflows/ci.yml`) runs rustfmt; clippy with `-D warnings` on macOS
-AArch64, Linux AArch64, Linux x86-64 and `no_std`; tests on macOS AArch64, Linux AArch64, Linux x86-64
-(run-time detection and `target-cpu=haswell`); the portable backend on nightly; the
-scalar path on big-endian PowerPC under QEMU; MSRV (1.89); docs; and both fuzz targets.
+AArch64, Linux AArch64, Linux x86-64 (runtime detection, `no_std`, `x86-64-v2` and
+`x86-64-v4`), Linux x86 (`i686`), and WebAssembly (`wasm32-wasip1`); tests on macOS
+AArch64, Linux AArch64, Linux x86-64 (run-time detection, `x86-64-v2`, `haswell`, and
+`x86-64-v4` natively or under Intel SDE), and WebAssembly SIMD128 under Node.js WASI; the portable backend
+on nightly; the scalar path on big-endian PowerPC under QEMU; MSRV (1.89); docs; and both
+fuzz targets.
 
 ## License
 

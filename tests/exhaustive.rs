@@ -5,19 +5,21 @@ mod common;
 
 use common::{Rng, backends, check_utf8, check_utf16};
 
-/// Every 1-, 2- and 3-byte input, placed so it straddles a 16-, 32-, 64- and 128-byte
+/// Every 1-, 2- and 3-byte input, placed so it straddles a 16-, 32-, 64-, 128- and 256-byte
 /// boundary, and so that it ends the input (where truncation is detected differently).
 #[test]
 fn utf8_every_sequence_up_to_3_bytes() {
     let backends = backends();
-    let mut buf = [b'a'; 192];
+    let mut buf = [b'a'; 260];
     for len in 1..=3 {
         for value in 0..(1u32 << (8 * len)) {
             let seq = &value.to_le_bytes()[..len];
             let expected = std::str::from_utf8(seq).is_ok();
-            // Lengths 64 + 1 and 128 + 2 put the sequence across a block boundary and at
-            // the end of the input; 62 puts it across the boundary in the middle.
-            for (offset, total) in [(0, len), (62, 130), (127 - len + 1, 128), (126, 129)] {
+            // Lengths 64 + 1, 128 + 2 and 256 + 1 put the sequence across a block boundary
+            // and at the end of the input; 62 puts it across the boundary in the middle.
+            for (offset, total) in
+                [(0, len), (62, 130), (127 - len + 1, 128), (126, 129), (254, 257)]
+            {
                 buf[offset..offset + len].copy_from_slice(seq);
                 for backend in &backends {
                     assert_eq!(
@@ -42,16 +44,16 @@ fn utf8_interesting_4_byte_sequences() {
         0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF,
     ];
     let backends = backends();
-    let mut buf = [b'a'; 160];
+    let mut buf = [b'a'; 270];
     for &a in &INTERESTING {
         for &b in &INTERESTING {
             for &c in &INTERESTING {
                 for &d in &INTERESTING {
                     let seq = [a, b, c, d];
                     let expected = std::str::from_utf8(&seq).is_ok();
-                    for offset in [0, 13, 15, 29, 31, 61, 62, 63, 64, 125, 127, 156] {
+                    for offset in [0, 13, 15, 29, 31, 61, 62, 63, 64, 125, 127, 253, 255, 266] {
                         buf[offset..offset + 4].copy_from_slice(&seq);
-                        for total in [offset + 4, 160] {
+                        for total in [offset + 4, 270] {
                             for backend in &backends {
                                 assert_eq!(
                                     (backend.utf8_is_valid)(&buf[..total]),
@@ -139,12 +141,14 @@ fn utf16_interesting_sequences() {
         }
     }
     for case in &cases {
-        for offset in [0, 1, 6, 7, 8, 9, 14, 15, 16, 17, 31, 32, 33, 34, 63, 64, 65, 66] {
+        for offset in
+            [0, 1, 6, 7, 8, 9, 14, 15, 16, 17, 31, 32, 33, 34, 63, 64, 65, 66, 127, 128, 129]
+        {
             for fill in [[0x61, 0x61], [0xD83D, 0xDE00]] {
                 let mut s: Vec<u16> = fill.iter().copied().cycle().take(offset).collect();
                 s.extend_from_slice(case);
                 check_utf16(&s);
-                s.extend(fill.iter().copied().cycle().take(70));
+                s.extend(fill.iter().copied().cycle().take(130));
                 check_utf16(&s);
             }
         }

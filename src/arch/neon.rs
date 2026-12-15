@@ -1,4 +1,4 @@
-//! AArch64 NEON backend (every Apple Silicon Mac).
+//! AArch64 NEON backend (AWS Graviton, Ampere, Nvidia Grace, Apple Silicon, etc.).
 //!
 //! NEON is part of the AArch64 baseline, so this backend needs no runtime detection.
 

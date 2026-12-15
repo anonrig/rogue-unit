@@ -45,8 +45,8 @@ repository.workspace = true
 
 [features]
 default = ["std"]
-# Runtime CPU feature detection (AVX2 on x86_64). Without it, only features
-# enabled at compile time (e.g. `-C target-cpu=native`) are used.
+# Runtime CPU feature detection (AVX-512, AVX2, SSE4.1 on x86/x86_64). Without it,
+# only features enabled at compile time (e.g. `-C target-cpu=native`) are used.
 std = []
 # Nightly-only backend built on the experimental `core::simd` portable SIMD API.
 portable-simd = []
