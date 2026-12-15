@@ -10,6 +10,9 @@ Fast UTF-8 and UTF-16 validation, and JavaScript's
 in Rust. SIMD on every function, zero-copy whenever the input is already well-formed,
 `no_std` (with optional `alloc` — disable default features for a zero-allocator build).
 
+Try it live in the [WebAssembly SIMD128 playground](https://rogue-unit.yagiz.co)
+(`playground/`, deployed on Cloudflare Workers via `node --run deploy`).
+
 ```rust
 use std::borrow::Cow;
 

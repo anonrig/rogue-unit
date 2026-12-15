@@ -1,0 +1,22 @@
+[package]
+name = "rogue-unit-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# Standalone workspace so root `cargo test --workspace` and MSRV checks stay independent.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rogue-unit = { path = "../..", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

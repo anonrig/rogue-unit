@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>rogue-unit — SIMD UTF-8 &amp; UTF-16 WebAssembly Playground</title>
+    <meta
+      name="description"
+      content="Interactive WebAssembly SIMD128 playground for rogue-unit: fast UTF-8 validation, UTF-16 isWellFormed, and to_well_formed in Rust."
+    />
+    <link rel="stylesheet" href="/src/client/style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-row">
+            <h1>rogue-unit</h1>
+            <span class="pill pill-accent" id="backend-badge">loading wasm…</span>
+            <span class="pill pill-muted" id="wasm-size-badge"></span>
+          </div>
+          <p class="subtitle">
+            Hunting down rogue code units at SIMD speed — live WebAssembly playground for UTF-8 &amp; UTF-16
+            <code>to_well_formed</code>.
+          </p>
+        </div>
+        <nav class="links">
+          <a href="https://github.com/anonrig/rogue-unit" target="_blank" rel="noreferrer">GitHub</a>
+          <a href="https://crates.io/crates/rogue-unit" target="_blank" rel="noreferrer">crates.io</a>
+          <a href="https://docs.rs/rogue-unit" target="_blank" rel="noreferrer">docs.rs</a>
+        </nav>
+      </header>
+
+      <main class="stack">
+        <section class="card controls-card">
+          <div class="controls-grid">
+            <label class="field">
+              <span class="field-label">Encoding &amp; API</span>
+              <select id="mode-select" aria-label="Select UTF-8 or UTF-16 to_well_formed mode">
+                <option value="utf8">UTF-8 — utf8::to_well_formed (&amp;[u8])</option>
+                <option value="utf16">UTF-16 — utf16::to_well_formed (&amp;[u16])</option>
+                <option value="utf16le">UTF-16LE bytes — utf16::to_well_formed_le_bytes (&amp;[u8])</option>
+                <option value="utf16be">UTF-16BE bytes — utf16::to_well_formed_be_bytes (&amp;[u8])</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span class="field-label">Input format</span>
+              <select id="format-select" aria-label="Input format">
+                <option value="escapes">Text + escapes (\xNN, \uXXXX)</option>
+                <option value="hex">Raw hex bytes / u16 units</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span class="field-label">WASM execution</span>
+              <select id="runtime-select" aria-label="WASM runtime target">
+                <option value="browser">Browser WASM (instant, local)</option>
+                <option value="worker">Cloudflare Worker Edge (/api/run)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="input-header">
+            <div>
+              <span class="field-label">Input</span>
+              <span class="hint" id="syntax-hint"></span>
+            </div>
+            <div class="input-meta">
+              <span class="mono-stat" id="input-stats">0 bytes</span>
+              <button type="button" class="btn btn-ghost" id="clear-btn">Clear</button>
+              <button type="button" class="btn btn-primary" id="run-btn">Run to_well_formed</button>
+            </div>
+          </div>
+
+          <textarea
+            id="input-box"
+            rows="4"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="Type text or escape sequences like ab\xF0\x9F\x41 or a\uD800b…"
+          ></textarea>
+
+          <div class="parse-error" id="parse-error" hidden></div>
+
+          <div class="presets-row">
+            <span class="presets-label">Presets:</span>
+            <div class="presets" id="presets"></div>
+          </div>
+        </section>
+
+        <section class="card result-card">
+          <div class="status-bar" id="status-bar">
+            <div class="status-left">
+              <span class="status-badge" id="status-badge">—</span>
+              <span class="pill pill-muted" id="cow-badge"></span>
+              <span class="status-detail" id="status-detail"></span>
+            </div>
+            <div class="status-right">
+              <span class="mono-stat" id="exec-meta"></span>
+              <button
+                type="button"
+                class="btn btn-ghost"
+                id="bench-btn"
+                title="Run 50,000 iterations in local WASM SIMD128"
+              >
+                Bench 50k×
+              </button>
+            </div>
+          </div>
+
+          <div class="metrics-strip" id="metrics-strip">
+            <div class="metric">
+              <span class="metric-label" id="err-pos-label">valid_up_to</span>
+              <span class="metric-value" id="metric-err-pos">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label" id="err-len-label">error_len</span>
+              <span class="metric-value" id="metric-err-len">—</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Replacements (U+FFFD)</span>
+              <span class="metric-value" id="metric-repl">0</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Output size</span>
+              <span class="metric-value" id="metric-out-size">0 bytes</span>
+            </div>
+          </div>
+
+          <div class="output-block">
+            <div class="block-header">
+              <span class="field-label">to_well_formed output</span>
+              <div class="block-actions">
+                <button type="button" class="btn btn-ghost" id="copy-text-btn">Copy text</button>
+                <button type="button" class="btn btn-ghost" id="copy-hex-btn">Copy hex</button>
+              </div>
+            </div>
+            <div class="rendered-output" id="rendered-output"></div>
+          </div>
+
+          <div class="inspector-grid">
+            <div class="inspector-col">
+              <div class="block-header">
+                <span class="field-label" id="in-tokens-label">Input bytes</span>
+                <span class="legend">
+                  <span class="dot dot-err"></span> first error / rogue
+                  <span class="dot dot-pair"></span> surrogate pair
+                </span>
+              </div>
+              <div class="token-strip" id="input-tokens"></div>
+            </div>
+
+            <div class="inspector-col">
+              <div class="block-header">
+                <span class="field-label" id="out-tokens-label">Output bytes</span>
+                <span class="legend">
+                  <span class="dot dot-repl"></span> U+FFFD replacement
+                </span>
+              </div>
+              <div class="token-strip" id="output-tokens"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card snippet-card">
+          <div class="block-header">
+            <span class="field-label">Equivalent Rust</span>
+            <button type="button" class="btn btn-ghost" id="copy-rust-btn">Copy Rust</button>
+          </div>
+          <pre class="code-box"><code id="rust-snippet"></code></pre>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/client/app.ts"></script>
+  </body>
+</html>
