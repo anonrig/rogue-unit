@@ -862,6 +862,20 @@ pub(crate) unsafe fn run_four_byte_inline<V: Utf8Vector>(
         *offset += block;
         *prev_input = last_v3;
 
+        // Also probe block 1 before committing to a full 16-block chunk: emoji streams
+        // frequently interleave 3-byte BMP symbols (e.g. U+2728 ✨, U+200D ZWJ, U+FE0F VS16)
+        // every ~100 bytes, so failing on block 1 avoids wasting 15 blocks before fallback.
+        if *offset + block <= len {
+            let second = load4::<V>(ptr.add(*offset));
+            check_four_byte_block(second, c0, f0, x90, &mut prev_4, &mut err);
+            if err.any() {
+                return false;
+            }
+            last_v3 = second[3];
+            *offset += block;
+            *prev_input = last_v3;
+        }
+
         while *offset + block <= len {
             let chunk_start = *offset;
             let chunk_end = chunk_start + RUN_FAST * block;

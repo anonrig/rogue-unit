@@ -469,48 +469,54 @@ unsafe fn avx512_run_four_byte(
     let mut prev_f0: __mmask64 =
         if prev_clean { 0 } else { _mm512_cmpeq_epi8_mask(prev_input.0, f0) };
 
-    let mut err: __mmask64 = 0;
-    for v in first {
-        let l4 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(v.0, fc), f0);
-        let ge_c0 = _mm512_cmpge_epu8_mask(v.0, c0);
-        let cont = _mm512_cmplt_epi8_mask(v.0, cont_thresh);
-        let need_cont =
-            prev_mask::<1>(l4, prev_4) | prev_mask::<2>(l4, prev_4) | prev_mask::<3>(l4, prev_4);
-        let is_f0 = _mm512_cmpeq_epi8_mask(v.0, f0);
-        let lt_90 = _mm512_cmplt_epu8_mask(v.0, x90);
-        err |= (ge_c0 ^ l4) | (need_cont ^ cont) | (prev_mask::<1>(is_f0, prev_f0) & lt_90);
-        prev_4 = l4;
-        prev_f0 = is_f0;
-    }
-    if err != 0 {
+    let mut check_block = |blk: [U8x64; 4]| -> __mmask64 {
+        let mut e: __mmask64 = 0;
+        for v in blk {
+            let l4 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(v.0, fc), f0);
+            let ge_c0 = _mm512_cmpge_epu8_mask(v.0, c0);
+            let cont = _mm512_cmplt_epi8_mask(v.0, cont_thresh);
+            let need_cont = prev_mask::<1>(l4, prev_4)
+                | prev_mask::<2>(l4, prev_4)
+                | prev_mask::<3>(l4, prev_4);
+            let is_f0 = _mm512_cmpeq_epi8_mask(v.0, f0);
+            let lt_90 = _mm512_cmplt_epu8_mask(v.0, x90);
+            e |= (ge_c0 ^ l4) | (need_cont ^ cont) | (prev_mask::<1>(is_f0, prev_f0) & lt_90);
+            prev_4 = l4;
+            prev_f0 = is_f0;
+        }
+        e
+    };
+
+    if check_block(first) != 0 {
         return false;
     }
     let mut last_v3 = first[3];
     *offset += BLOCK;
     *prev_input = last_v3;
 
+    // Also probe block 1 before committing to a full 16-block chunk, so emoji streams with
+    // interleaved 3-byte BMP symbols (ZWJ, VS16, ✨) fall back without wasting a 4 KiB run.
+    if *offset + BLOCK <= len {
+        // SAFETY: `*offset + BLOCK <= len`.
+        let second = unsafe { load4_64(ptr.add(*offset)) };
+        if check_block(second) != 0 {
+            return false;
+        }
+        last_v3 = second[3];
+        *offset += BLOCK;
+        *prev_input = last_v3;
+    }
+
     while *offset + BLOCK <= len {
         let chunk_start = *offset;
         let chunk_end = chunk_start + RUN_FAST_MASK * BLOCK;
         let mut cur_off = chunk_start;
-        err = 0;
+        let mut err: __mmask64 = 0;
         while cur_off < chunk_end && cur_off + BLOCK <= len {
             // SAFETY: `cur_off + BLOCK <= len`.
             let next = unsafe { load4_64(ptr.add(cur_off)) };
             last_v3 = next[3];
-            for v in next {
-                let l4 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(v.0, fc), f0);
-                let ge_c0 = _mm512_cmpge_epu8_mask(v.0, c0);
-                let cont = _mm512_cmplt_epi8_mask(v.0, cont_thresh);
-                let need_cont = prev_mask::<1>(l4, prev_4)
-                    | prev_mask::<2>(l4, prev_4)
-                    | prev_mask::<3>(l4, prev_4);
-                let is_f0 = _mm512_cmpeq_epi8_mask(v.0, f0);
-                let lt_90 = _mm512_cmplt_epu8_mask(v.0, x90);
-                err |= (ge_c0 ^ l4) | (need_cont ^ cont) | (prev_mask::<1>(is_f0, prev_f0) & lt_90);
-                prev_4 = l4;
-                prev_f0 = is_f0;
-            }
+            err |= check_block(next);
             cur_off += BLOCK;
         }
         if err != 0 {
