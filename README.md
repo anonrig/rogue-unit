@@ -265,9 +265,9 @@ API. To run them: `cargo +nightly bench -p rogue-unit-bench --features portable-
 
 ## How it works
 
-### UTF-8: adaptive 4-tier validation and streaming lossy decoding
+### UTF-8: adaptive 5-tier validation and fused streaming lossy decoding
 
-Validation dispatches adaptively across four specialized SIMD tiers based on the maximum
+Validation dispatches adaptively across five specialized SIMD tiers based on the maximum
 byte value in each 4-vector block (`src/utf8/simd.rs`):
 
 1. **ASCII (`max < 0x80`):** a 16-vector unrolled OR-reduction fast entry (256 B on
@@ -276,26 +276,34 @@ byte value in each 4-vector block (`src/utf8/simd.rs`):
    tables.
 2. **1+2-byte UTF-8 (`max < 0xE0`, Latin / Cyrillic / Greek / Arabic / Hebrew):** 8 ALU
    instructions per vector (`prev_lead == is_cont`, `max < 0xE0`, and `min(v + 0x40) >= 2`
-   to reject overlong `0xC0`/`0xC1`).
+   to reject overlong `0xC0`/`0xC1`). On AVX-512 this runs directly on 64-bit opmasks
+   (`__mmask64`) with scalar `shld` shifts.
 3. **1+3-byte UTF-8 (`max < 0xF0`, CJK):** 11 instructions per vector using a single table
    lookup (`CJK_LEAD_TABLE`) to isolate unrestricted 3-byte leads (`0xE1..=0xEC`,
-   `0xEE..=0xEF`) and verify `is_cont == (prev1_is_3 | prev2_is_3)`.
-4. **General UTF-8 (Keiser–Lemire lookup):** handles every 1- to 4-byte sequence with
+   `0xEE..=0xEF`) and verify `is_cont == (prev1_is_3 | prev2_is_3)`, or pure opmask
+   comparisons with zero table lookups on AVX-512.
+4. **1+4-byte UTF-8 (`U+10000..=U+3FFFF`, emoji / Planes 1–3):** 11 instructions per
+   vector with zero table lookups (`lead == 0xF0`, `is_cont == prev1 | prev2 | prev3`, and
+   `prev1(lead) => v >= 0x90`), or pure opmask arithmetic on AVX-512.
+5. **General UTF-8 (Keiser–Lemire lookup):** handles every 1- to 4-byte sequence with
    precomputed `b1 = BYTE_1_HIGH[hi] & BYTE_1_LOW[lo]` (computing `shr4` once per vector
-   instead of twice), running multi-block stretches per horizontal error check.
+   instead of twice). On x86-64 CPUs with AVX-512 VBMI (Intel Ice Lake / Sapphire Rapids /
+   Granite Rapids, AMD EPYC Zen 4 / Zen 5), `avx512_run_general_vbmi` computes `b1` and
+   `b2` via 64-entry `vpermb` tables with zero nibble shifts or masks.
 
 - **Exact errors at no cost to the fast path.** On error, `locate_error_simd` pinpoints
   the exact failing byte with SIMD (`first_nonzero`) so the scalar decoder inspects only
   the single failing sequence (`core::str` / WHATWG maximal subpart semantics).
 - **Zero-`_memcpy` short strings and tails.** Pure-ASCII inputs under 64 bytes use
   branchless overlapping `u64`/`u32` loads. Non-ASCII tails use an overlapping zero-padded
-  shuffle (`vqtbl1q_u8` on NEON, `pshufb` on SSE4.1, `i8x16.swizzle` on Wasm), a single
-  page-fault-safe masked load (`vmovdqu8 zmm{k}{z}`) on AVX-512, or branchless stack
-  padding.
-- **Single-pass streaming lossy decoding (`utf8::to_well_formed`).** Valid input is
-  borrowed without copying; invalid input is decoded in one streaming SIMD pass
-  (`to_well_formed_streaming`), adapting between 4-block sparse stepping and 1-vector
-  dense stepping with inline short-span copies.
+  shuffle (`vqtbl1q_u8` on NEON, `pshufb` on SSE4.1/AVX2, `i8x16.swizzle` on Wasm), a
+  single page-fault-safe masked load (`vmovdqu8 zmm{k}{z}`) on AVX-512, or branchless
+  stack padding.
+- **Fused single-read streaming lossy decoding (`utf8::to_well_formed`).** Valid input is
+  borrowed without copying; invalid input is speculatively copied to the output buffer as
+  each block or vector is validated (`to_well_formed_streaming`), reading every valid byte
+  once and rewinding only on the failing block (with a fast path for single-byte errors on
+  ASCII boundaries).
 
 ### UTF-16: single-load carried-high-surrogate validation and hybrid patching
 
@@ -310,14 +318,17 @@ mismatch = prev_high ^ is_low
 lone     = (is_low & !prev_high) | next1(prev_high & !is_low)
 ```
 
-Each 4-vector block escalates adaptively through three levels:
+Short strings (`LANES <= len < 4 * LANES`) take a 1-/2-vector `any_surrogate` fast exit;
+longer inputs escalate adaptively through three levels:
 
 1. **Clean**: 8-vector horizontal minimum (`(x - 0xD800) < 0x0800`; 256 B on NEON/AVX2,
    512 B on AVX-512). Most text stops here.
-2. **Paired**: `prev_high == is_low` across 4 vectors. Emoji-heavy text stops here.
+2. **Paired**: `prev_high == is_low`, batched across 8 vectors (2 blocks) per horizontal
+   reduction for up to 32 blocks before re-testing for clean stretches. Emoji-heavy and
+   mixed HTML text stops here.
 3. **Broken**: sparse errors (`<= 8` mismatches per block) are patched via a packed
    bitmask (`bitmask4`), while dense broken runs escalate to a branchless SIMD replacement
-   loop.
+   loop (using masked `vmovdqu16` stores in place on AVX-512).
 
 On NEON, both validation and replacement use plain `ldp` / `stp` (`vld1q_u16` /
 `vst1q_u16`) to load and store 16 code units at a time, extracting all 16 high bytes with
@@ -331,7 +342,7 @@ surrogate onward.
 | Backend | Target | Selected |
 |---|---|---|
 | NEON | AArch64 (AWS Graviton, Ampere, Nvidia Grace, Apple Silicon, Linux/Windows on ARM) | at compile time (NEON is baseline) |
-| AVX-512 | x86-64 with AVX-512F + AVX-512BW (`x86-64-v4`: Intel Xeon Skylake-X / Ice Lake / Sapphire Rapids / Granite Rapids, AMD EPYC Zen 4 / Zen 5) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
+| AVX-512 | x86-64 with AVX-512F + AVX-512BW (plus automatic AVX-512 VBMI acceleration on Ice Lake / Sapphire Rapids / Granite Rapids and AMD EPYC Zen 4 / Zen 5) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | AVX2 | x86 / x86-64 (`x86-64-v3`: Intel Haswell+, AMD EPYC Zen 1–3) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SSE4.1 | x86 / x86-64 (`x86-64-v2`: older Xeons, Intel Atoms, AVX-masked VMs) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SIMD128 | WebAssembly (`wasm32`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` |
@@ -396,8 +407,8 @@ cannot be inlined.
   is from an Apple M5 Max.
   - The x86-64 (AVX-512, AVX2, SSE4.1) and WebAssembly SIMD128 backends are *correct*: the
     full conformance, exhaustive and differential test suite runs on every one of them in
-    CI (real x86-64 Linux hardware for SSE4.1/AVX2, native or Intel SDE `-skx` for AVX-512,
-    and Node.js WASI for `wasm32` SIMD128).
+    CI (real x86-64 Linux hardware for SSE4.1/AVX2, native or Intel SDE `-icx` for AVX-512
+    + VBMI, and Node.js WASI for `wasm32` SIMD128).
   - They have not yet been benchmarked or micro-tuned on native Xeon/EPYC/Graviton server
     silicon; Rosetta timings say nothing about native x86 performance, so none are reported.
 - **The `core::simd` backend needs nightly Rust.** `std::simd` is unstable, and its API
@@ -447,7 +458,7 @@ cd fuzz && cargo +nightly fuzz run utf8      # or utf16
 |---|---|---|
 | macOS on Apple Silicon | NEON | tests, clippy, nightly, benchmark build |
 | Linux on AArch64 (AWS Graviton, Ampere, Nvidia Grace, etc.) | NEON | tests, clippy, benchmark build |
-| Linux on x86-64 with AVX-512 (`x86-64-v4`: Xeon Skylake-X+, EPYC Zen 4+) | AVX-512F + AVX-512BW, detected at run time or enabled at compile time | tests (native or Intel SDE `-skx`), clippy |
+| Linux on x86-64 with AVX-512 (`x86-64-v4` + VBMI: Xeon Skylake-X / Ice Lake+, EPYC Zen 4+) | AVX-512F + AVX-512BW (+ VBMI), detected at run time or enabled at compile time | tests (native or Intel SDE `-icx`), clippy |
 | Linux on x86-64 with AVX2 (`x86-64-v3`: Haswell+, Zen 1–3) | AVX2, detected at run time or enabled at compile time | tests, clippy, nightly, benchmark build, fuzzing |
 | Linux on x86-64 with SSE4.1 (`x86-64-v2`) | SSE4.1, detected at run time or enabled at compile time | tests, clippy, fuzzing |
 | Linux on x86 32-bit (`i686`) | AVX2 / SSE4.1, detected at run time or enabled at compile time | clippy |
