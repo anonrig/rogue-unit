@@ -345,17 +345,17 @@ jobs:
         env:
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
         run: |
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=128" \
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu max,v=true,vlen=128" \
           cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=128" \
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu max,v=true,vlen=128" \
           cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --test exhaustive -- \
             utf8_random_differential utf16_random_differential utf16_interesting_sequences large_inputs
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=256" \
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu max,v=true,vlen=256" \
           cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=256" \
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu max,v=true,vlen=256" \
           cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --test exhaustive -- \
             utf8_random_differential utf16_random_differential large_inputs
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=false" \
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu max,v=false" \
           cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance
 
   loongarch64-lsx:
