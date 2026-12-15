@@ -97,6 +97,31 @@ pub(crate) fn utf8_find_error_block(bytes: &[u8]) -> Option<usize> {
     }
 }
 
+/// See [`utf8::simd::locate_error_simd`].
+#[cold]
+#[inline(never)]
+pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> utf8::Utf8Error {
+    // SAFETY: each backend is only called where the CPU supports it.
+    #[allow(unused_unsafe)]
+    unsafe {
+        call_best!(utf8_locate_error(bytes, block), scalar = utf8::locate_error_scalar)
+    }
+}
+
+/// See [`utf8::simd::to_well_formed_streaming`].
+#[cold]
+#[inline(never)]
+pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {
+    // SAFETY: each backend is only called where the CPU supports it.
+    #[allow(unused_unsafe)]
+    unsafe {
+        call_best!(
+            utf8_to_well_formed_slow(bytes, first_block),
+            scalar = utf8::scalar_to_well_formed_slow
+        )
+    }
+}
+
 /// See [`utf16::simd::find_lone`].
 #[inline(always)]
 pub(crate) fn utf16_find_lone(s: &[u16]) -> Option<usize> {

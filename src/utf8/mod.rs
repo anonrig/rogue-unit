@@ -28,6 +28,17 @@ pub struct Utf8Error {
 }
 
 impl Utf8Error {
+    #[inline(always)]
+    pub(crate) const fn new(valid_up_to: usize, error_len: Option<usize>) -> Self {
+        Self {
+            valid_up_to,
+            error_len: match error_len {
+                Some(len) => Some(len as u8),
+                None => None,
+            },
+        }
+    }
+
     /// The length of the longest prefix of the input that is valid UTF-8.
     #[must_use]
     #[inline]
@@ -88,23 +99,42 @@ pub fn is_valid(bytes: &[u8]) -> bool {
 /// copying into a padded SIMD block costs more than the check itself.
 const SHORT: usize = 64;
 
-/// `true` if `bytes` (shorter than [`SHORT`]) is all ASCII, 8 bytes at a time.
+/// `true` if `bytes` (shorter than [`SHORT`]) is all ASCII, using unrolled integer loads.
 #[inline(always)]
 fn is_ascii_short(bytes: &[u8]) -> bool {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     let len = bytes.len();
-    if len >= 8 {
-        // Overlapping 8-byte loads cover every byte, including a tail shorter than 8.
-        let mut acc = 0;
-        let mut i = 0;
-        while i + 8 < len {
-            acc |= u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-            i += 8;
+    let ptr = bytes.as_ptr();
+    // SAFETY: every `read_unaligned` is guarded by a length check on `len`.
+    unsafe {
+        if len >= 32 {
+            let a = ptr.cast::<u64>().read_unaligned()
+                | ptr.add(8).cast::<u64>().read_unaligned()
+                | ptr.add(16).cast::<u64>().read_unaligned()
+                | ptr.add(24).cast::<u64>().read_unaligned();
+            let b = ptr.add(len - 32).cast::<u64>().read_unaligned()
+                | ptr.add(len - 24).cast::<u64>().read_unaligned()
+                | ptr.add(len - 16).cast::<u64>().read_unaligned()
+                | ptr.add(len - 8).cast::<u64>().read_unaligned();
+            (a | b) & HIGH_BITS == 0
+        } else if len >= 16 {
+            let a = ptr.cast::<u64>().read_unaligned() | ptr.add(8).cast::<u64>().read_unaligned();
+            let b = ptr.add(len - 16).cast::<u64>().read_unaligned()
+                | ptr.add(len - 8).cast::<u64>().read_unaligned();
+            (a | b) & HIGH_BITS == 0
+        } else if len >= 8 {
+            let a = ptr.cast::<u64>().read_unaligned();
+            let b = ptr.add(len - 8).cast::<u64>().read_unaligned();
+            (a | b) & HIGH_BITS == 0
+        } else if len >= 4 {
+            let a = ptr.cast::<u32>().read_unaligned();
+            let b = ptr.add(len - 4).cast::<u32>().read_unaligned();
+            (a | b) & 0x8080_8080 == 0
+        } else if len > 0 {
+            (*ptr | *ptr.add(len >> 1) | *ptr.add(len - 1)) < 0x80
+        } else {
+            true
         }
-        acc |= u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
-        acc & HIGH_BITS == 0
-    } else {
-        bytes.iter().fold(0, |acc, &b| acc | b) < 0x80
     }
 }
 
@@ -127,17 +157,16 @@ pub fn validate(bytes: &[u8]) -> Result<&str, Utf8Error> {
     match crate::arch::utf8_find_error_block(bytes) {
         // SAFETY: the bytes were just validated.
         None => Ok(unsafe { str::from_utf8_unchecked(bytes) }),
-        Some(block) => Err(locate_error(bytes, block)),
+        Some(block) => Err(crate::arch::utf8_locate_error(bytes, block)),
     }
 }
 
-/// Find the exact error, given the start of the block where SIMD validation found it.
-///
-/// Every sequence that ends before `block` is valid, so a scalar decoder only has to start
-/// at the first byte of the sequence that crosses `block` (at most 3 bytes before it).
+/// Scalar fallback to find the exact error, given the start of the block where validation
+/// found it.
+#[allow(dead_code)]
 #[cold]
 #[inline(never)]
-fn locate_error(bytes: &[u8], block: usize) -> Utf8Error {
+pub(crate) fn locate_error_scalar(bytes: &[u8], block: usize) -> Utf8Error {
     let mut start = block.min(bytes.len());
     for _ in 0..4 {
         if start == 0 {
@@ -181,33 +210,58 @@ const fn is_continuation(byte: u8) -> bool {
 #[must_use]
 #[inline]
 pub fn to_well_formed(bytes: &[u8]) -> Cow<'_, str> {
-    match validate(bytes) {
-        Ok(s) => Cow::Borrowed(s),
-        Err(error) => Cow::Owned(to_well_formed_slow(bytes, error)),
+    if bytes.len() < SHORT && is_ascii_short(bytes) {
+        // SAFETY: ASCII is valid UTF-8.
+        return Cow::Borrowed(unsafe { str::from_utf8_unchecked(bytes) });
+    }
+    match crate::arch::utf8_find_error_block(bytes) {
+        // SAFETY: the bytes were just validated.
+        None => Cow::Borrowed(unsafe { str::from_utf8_unchecked(bytes) }),
+        Some(block) => Cow::Owned(crate::arch::utf8_to_well_formed_slow(bytes, block)),
     }
 }
 
+/// Scalar fallback for [`to_well_formed`] on targets without a SIMD backend.
+#[allow(dead_code)]
 #[cold]
-fn to_well_formed_slow(mut bytes: &[u8], mut error: Utf8Error) -> String {
-    const REPLACEMENT: &str = "\u{FFFD}";
-    let mut out = String::with_capacity(bytes.len() + REPLACEMENT.len());
-    loop {
-        let (valid, rest) = bytes.split_at(error.valid_up_to);
-        // SAFETY: `validate` reported that `bytes[..valid_up_to]` is valid.
-        out.push_str(unsafe { str::from_utf8_unchecked(valid) });
-        out.push_str(REPLACEMENT);
-        let Some(invalid) = error.error_len() else {
-            return out;
-        };
-        bytes = &rest[invalid..];
-        match validate(bytes) {
-            Ok(tail) => {
-                out.push_str(tail);
-                return out;
+pub(crate) fn scalar_to_well_formed_slow(bytes: &[u8], first_block: usize) -> String {
+    let mut out = alloc::vec::Vec::with_capacity(bytes.len() + (bytes.len() >> 4).max(16) + 3);
+    let mut start = first_block.min(bytes.len());
+    if start > 0 {
+        let mut k = start - 1;
+        while k > 0 && is_continuation(bytes[k]) {
+            k -= 1;
+        }
+        start = k;
+    }
+    let Err((first_at, first_len)) = simd::scan_scalar_until_error(bytes, start) else {
+        simd::push_valid_and_replacement(&mut out, bytes, false);
+        // SAFETY: `scan_scalar_until_error` confirmed the input is valid UTF-8.
+        return unsafe { String::from_utf8_unchecked(out) };
+    };
+    simd::push_valid_and_replacement(&mut out, &bytes[..first_at], true);
+    let Some(first_invalid) = first_len else {
+        // SAFETY: `bytes[..first_at]` is valid UTF-8 and U+FFFD is valid UTF-8.
+        return unsafe { String::from_utf8_unchecked(out) };
+    };
+    let mut pos = first_at + first_invalid;
+    while pos < bytes.len() {
+        match simd::scan_scalar_until_error(bytes, pos) {
+            Ok(()) => {
+                simd::push_valid_and_replacement(&mut out, &bytes[pos..], false);
+                break;
             }
-            Err(next) => error = next,
+            Err((err_at, err_len)) => {
+                simd::push_valid_and_replacement(&mut out, &bytes[pos..err_at], true);
+                let Some(invalid) = err_len else {
+                    break;
+                };
+                pos = err_at + invalid;
+            }
         }
     }
+    // SAFETY: every pushed span was validated as UTF-8 and every replacement is U+FFFD.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// The scalar backend: the standard library's validator.

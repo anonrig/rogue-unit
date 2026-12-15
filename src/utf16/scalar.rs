@@ -4,61 +4,18 @@
 use super::simd::REPLACEMENT;
 
 #[inline(always)]
-const fn is_surrogate(unit: u16) -> bool {
+pub(crate) const fn is_surrogate(unit: u16) -> bool {
     unit & 0xF800 == 0xD800
 }
 
 #[inline(always)]
-const fn is_high(unit: u16) -> bool {
+pub(crate) const fn is_high(unit: u16) -> bool {
     unit & 0xFC00 == 0xD800
 }
 
 #[inline(always)]
-const fn is_low(unit: u16) -> bool {
+pub(crate) const fn is_low(unit: u16) -> bool {
     unit & 0xFC00 == 0xDC00
-}
-
-/// `true` if `s[j]` is a lone surrogate. Looks only at `s[j - 1]`, `s[j]` and `s[j + 1]`.
-#[cfg_attr(
-    not(any(
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
-        all(target_arch = "x86_64", any(target_feature = "avx2", feature = "std")),
-        feature = "portable-simd"
-    )),
-    allow(dead_code, reason = "only used by SIMD backends")
-)]
-#[inline(always)]
-pub(crate) fn is_lone_at(s: &[u16], j: usize) -> bool {
-    let unit = s[j];
-    if !is_surrogate(unit) {
-        return false;
-    }
-    if is_high(unit) {
-        !s.get(j + 1).is_some_and(|&next| is_low(next))
-    } else {
-        !(j > 0 && is_high(s[j - 1]))
-    }
-}
-
-/// Write `src[j]` to `dst[j]`, replaced by U+FFFD if it is a lone surrogate.
-///
-/// # Safety
-/// `src` must be valid for reading, and `dst` for writing, `len` `u16`s; `j < len`.
-/// `dst` may equal `src`.
-#[inline(always)]
-pub(crate) unsafe fn fix_lane(src: *const u16, dst: *mut u16, len: usize, j: usize) {
-    // SAFETY: the caller guarantees `j < len` and that both pointers are valid for `len`
-    // code units; `j - 1` and `j + 1` are only read when they are in `0..len`.
-    unsafe {
-        let unit = *src.add(j);
-        let lone = is_surrogate(unit)
-            && if is_high(unit) {
-                !(j + 1 < len && is_low(*src.add(j + 1)))
-            } else {
-                !(j > 0 && is_high(*src.add(j - 1)))
-            };
-        *dst.add(j) = if lone { REPLACEMENT } else { unit };
-    }
 }
 
 /// `true` if any of the four `u16`s packed in `word` is a surrogate (SWAR).
@@ -76,30 +33,35 @@ const fn word_has_surrogate(word: u64) -> bool {
 /// Index of the first lone surrogate, scanning left to right.
 pub(crate) fn find_lone(s: &[u16]) -> Option<usize> {
     let len = s.len();
+    let ptr = s.as_ptr();
     let mut i = 0;
     while i < len {
         // Skip four code units at a time while none is a surrogate.
+        // Reading a native-endian `u64` preserves every 16-bit lane in native byte order
+        // on both little-endian and big-endian targets, and `word_has_surrogate` treats
+        // all four lanes symmetrically.
         while i + 4 <= len {
-            let word = u64::from(s[i])
-                | (u64::from(s[i + 1]) << 16)
-                | (u64::from(s[i + 2]) << 32)
-                | (u64::from(s[i + 3]) << 48);
+            // SAFETY: `i + 4 <= len`, so `ptr.add(i)` is valid for reading 4 `u16`s (8 bytes).
+            let word = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
             if word_has_surrogate(word) {
                 break;
             }
             i += 4;
         }
-        if i >= len {
-            break;
-        }
-        let unit = s[i];
-        if !is_surrogate(unit) {
-            i += 1;
-        } else if is_high(unit) && i + 1 < len && is_low(s[i + 1]) {
-            i += 2;
-        } else {
-            // A low surrogate here was not consumed by a preceding high one, so it is lone.
-            return Some(i);
+        // Scan the 4-unit window that triggered the SWAR break before re-testing SWAR.
+        let stop = (i + 4).min(len);
+        while i < stop {
+            // SAFETY: `i < stop <= len`.
+            let unit = unsafe { *ptr.add(i) };
+            if !is_surrogate(unit) {
+                i += 1;
+            // SAFETY: `i + 1 < len` is checked before dereferencing `ptr.add(i + 1)`.
+            } else if is_high(unit) && i + 1 < len && is_low(unsafe { *ptr.add(i + 1) }) {
+                i += 2;
+            } else {
+                // A low surrogate here was not consumed by a preceding high one, so it is lone.
+                return Some(i);
+            }
         }
     }
     None
@@ -110,8 +72,56 @@ pub(crate) fn find_lone(s: &[u16]) -> Option<usize> {
 /// # Safety
 /// Same as [`super::simd::fix`] without the CPU requirement.
 pub(crate) unsafe fn fix(src: *const u16, dst: *mut u16, len: usize, start: usize) {
-    for j in start..len {
-        // SAFETY: forwarded from the caller; `j < len`.
-        unsafe { fix_lane(src, dst, len, j) };
+    let in_place = core::ptr::eq(src, dst);
+    let mut j = start;
+    // If `start > 0` landed on the low half of a valid pair, consume it once; after this,
+    // every valid pair is consumed two units at a time so `j` never lands on a paired low.
+    if j < len && j > 0 {
+        // SAFETY: `0 < j < len`, so `j - 1` and `j` are both in bounds.
+        unsafe {
+            let unit = *src.add(j);
+            if is_low(unit) && is_high(*src.add(j - 1)) {
+                if !in_place {
+                    *dst.add(j) = unit;
+                }
+                j += 1;
+            }
+        }
+    }
+    while j < len {
+        while j + 4 <= len {
+            // SAFETY: `j + 4 <= len` and `src`/`dst` are valid for `len` code units.
+            let word = unsafe { src.add(j).cast::<u64>().read_unaligned() };
+            if word_has_surrogate(word) {
+                break;
+            }
+            if !in_place {
+                // SAFETY: `j + 4 <= len` and `dst` is valid for writing `len` code units.
+                unsafe { dst.add(j).cast::<u64>().write_unaligned(word) };
+            }
+            j += 4;
+        }
+        let stop = (j + 4).min(len);
+        while j < stop {
+            // SAFETY: `j < stop <= len` and `src`/`dst` are valid for `len` code units.
+            unsafe {
+                let unit = *src.add(j);
+                if !is_surrogate(unit) {
+                    if !in_place {
+                        *dst.add(j) = unit;
+                    }
+                    j += 1;
+                } else if is_high(unit) && j + 1 < len && is_low(*src.add(j + 1)) {
+                    if !in_place {
+                        *dst.add(j) = unit;
+                        *dst.add(j + 1) = *src.add(j + 1);
+                    }
+                    j += 2;
+                } else {
+                    *dst.add(j) = REPLACEMENT;
+                    j += 1;
+                }
+            }
+        }
     }
 }
