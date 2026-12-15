@@ -31,9 +31,15 @@ pub(crate) mod scalar;
             any(
                 target_feature = "avx2",
                 target_feature = "sse4.1",
+                target_feature = "ssse3",
                 target_feature = "sse2",
                 feature = "std"
             )
+        ),
+        all(
+            target_arch = "loongarch64",
+            feature = "loongarch-simd",
+            any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
         ),
         all(
             any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),

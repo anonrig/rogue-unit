@@ -361,9 +361,12 @@ other targets), testing `(lane & 0x00F8) == 0x00D8` directly on non-native byte 
 | AVX-512 | x86-64 with AVX-512F + AVX-512BW (plus automatic AVX-512 VBMI acceleration on Ice Lake / Sapphire Rapids / Granite Rapids and AMD EPYC Zen 4 / Zen 5) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | AVX2 | x86 / x86-64 (`x86-64-v3`: Intel Haswell+, AMD EPYC Zen 1–3) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SSE4.1 | x86 / x86-64 (`x86-64-v2`: older Xeons, Intel Atoms, AVX-masked VMs) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
-| SSE2 | x86 / x86-64 baseline (every x86-64 CPU, even in `no_std` without `-C target-cpu=…`) | fallback when AVX-512/AVX2/SSE4.1 aren't available; full SIMD UTF-16 + ASCII-accelerated UTF-8 |
+| SSSE3 | x86 / x86-64 (post-2006 CPUs with `pshufb`/`palignr` lacking SSE4.1) | at compile time with `-C target-feature=+ssse3`, else at run time (`std` feature); full 5-tier UTF-8 + 128-bit UTF-16 |
+| SSE2 | x86 / x86-64 baseline (every x86-64 CPU, even in `no_std` without `-C target-cpu=…`) | fallback when AVX-512/AVX2/SSE4.1/SSSE3 aren't available; full SIMD UTF-16 + ASCII-accelerated UTF-8 |
+| RVV 1.0 | RISC-V 64-bit (`riscv64`: SiFive, SpacemiT K1, T-Head C910/C920, RVA23) | vector-length-agnostic (128/256/512-bit) via stable inline `asm!`; compile-time `+v` or Linux `AT_HWCAP` run-time detection |
+| LSX | LoongArch64 (`loongarch64`: Loongson 3A5000/3A6000/3C5000) | opt-in `loongarch-simd` feature (Rust 1.101+); compile-time `+lsx` or Linux `AT_HWCAP` run-time detection; 16-lane UTF-16 (`vpickod.b`) |
 | SIMD128 | WebAssembly (`wasm32`, plus nightly `wasm64` via `wasm64-simd`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` (16-lane high-byte UTF-16 packing via `i8x16.shuffle`, plus optional `+relaxed-simd` for `i8x16_relaxed_swizzle` / `i16x8_relaxed_laneselect`) |
-| `core::simd` | any target (`powerpc64`/`powerpc64le`, `s390x`, `loongarch64`, `riscv64`, etc.), nightly only | `portable-simd` feature, on targets without the above |
+| `core::simd` | any target (`powerpc64`/`powerpc64le`, `s390x`, etc.), nightly only | `portable-simd` feature, on targets without the above |
 | scalar | everything else | fallback; UTF-16 uses endian-independent SWAR (4 units per `u64`) |
 
 The algorithms are written once, generic over small traits (`Utf8Vector`, and
@@ -413,17 +416,18 @@ cannot be inlined.
 ## Limitations
 
 - **SIMD backends:** NEON on AArch64 (little- and big-endian), AVX-512 (`avx512f` +
-  `avx512bw`, plus VBMI), AVX2, SSE4.1 and baseline SSE2 on x86/x86-64, and SIMD128
-  (with optional `relaxed-simd`) on `wasm32`.
-  - **x86-64 baseline SSE2** (pre-2008 CPUs, or `no_std` builds without `-C target-cpu=…`)
-    runs full 128-bit SIMD for UTF-16 and ASCII-skipping SIMD for UTF-8, delegating
-    non-ASCII UTF-8 tails to `core::str::from_utf8` (SSSE3 `pshufb` starts at SSE4.1 /
-    `x86-64-v2`). Only pre-SSE2 32-bit x86 falls back to scalar.
-  - **AArch64:** SVE/SVE2 isn't used (Rust `core::arch` has no stable SVE intrinsics yet).
-  - **PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), LoongArch (`loongarch64`) and
-    RISC-V (`riscv64`):** their `core::arch` SIMD intrinsics are still unstable in Rust.
-    On stable they use the endian-independent scalar/SWAR fallback; on nightly, enabling
-    `--features portable-simd` vectorizes them through LLVM (`core::simd`).
+  `avx512bw`, plus VBMI), AVX2, SSE4.1, SSSE3 and baseline SSE2 on x86/x86-64, RVV 1.0 on
+  `riscv64` (stable MSRV 1.89+), LSX on `loongarch64` (`loongarch-simd`, Rust 1.101+), and
+  SIMD128 (with optional `relaxed-simd`) on `wasm32` (and nightly `wasm64`).
+  - **x86-64 baseline SSE2** (pre-2006 CPUs without SSSE3, or `no_std` builds without
+    `-C target-cpu=…` / `-C target-feature=+ssse3`) runs full 128-bit SIMD for UTF-16 and
+    ASCII-skipping SIMD for UTF-8, delegating non-ASCII UTF-8 tails to
+    `core::str::from_utf8`. Only pre-SSE2 32-bit x86 falls back to scalar.
+  - **AArch64:** SVE/SVE2 isn't used (Rust `core::arch` SVE intrinsics are still unstable).
+  - **PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), and 32-bit ARM (`armv7`):**
+    their `core::arch` SIMD intrinsics are still unstable in Rust. On stable they use the
+    endian-independent scalar/SWAR fallback; on nightly, enabling `--features portable-simd`
+    vectorizes them through LLVM (`core::simd`).
 - **Performance is tuned and measured on Apple Silicon only.** Every number in this README
   is from an Apple M5 Max.
   - The x86-64 (AVX-512, AVX2, SSE4.1, SSE2) and WebAssembly SIMD128 / `relaxed-simd`
@@ -489,15 +493,19 @@ ready for Wasmtime, Spin, `jco`, Go, Python, or Rust hosts.
 | Linux on x86-64 with AVX-512 (`x86-64-v4` + VBMI: Xeon Skylake-X / Ice Lake+, EPYC Zen 4+) | AVX-512F + AVX-512BW (+ VBMI), detected at run time or enabled at compile time | tests (native or Intel SDE `-icx`), clippy |
 | Linux on x86-64 with AVX2 (`x86-64-v3`: Haswell+, Zen 1–3) | AVX2, detected at run time or enabled at compile time | tests, clippy, nightly, benchmark build, fuzzing |
 | Linux on x86-64 with SSE4.1 (`x86-64-v2`) | SSE4.1, detected at run time or enabled at compile time | tests, clippy, fuzzing |
+| Linux on x86-64 with SSSE3 | SSSE3 (`pshufb`/`palignr`, full 5-tier UTF-8 + 128-bit UTF-16) | tests, clippy |
 | Linux on x86-64 baseline / `no_std` (no `-C target-cpu`) | SSE2 (full SIMD UTF-16 + ASCII-accelerated UTF-8) | tests (zero-alloc + `alloc`), clippy |
-| Linux on x86 32-bit (`i686`) | AVX2 / SSE4.1 / SSE2, detected at run time or enabled at compile time | clippy |
+| Windows on x86-64 (MSVC) | AVX-512 / AVX2 / SSE4.1 / SSSE3 / SSE2 | tests (`std`, zero-alloc, `alloc`), clippy |
+| Linux on x86 32-bit (`i686`) | AVX2 / SSE4.1 / SSSE3 / SSE2, detected at run time or enabled at compile time | clippy |
+| Linux on RISC-V 64-bit (`riscv64`) | RVV 1.0 (vector-length agnostic, Linux `AT_HWCAP` or `+v`), or scalar fallback | tests under QEMU (`vlen=128`, `vlen=256`, and `v=false`), clippy |
+| Linux on LoongArch64 (`loongarch64`) | LSX 128-bit (`loongarch-simd`, Rust 1.101+, `AT_HWCAP` or `+lsx`), or scalar | tests under QEMU (nightly), clippy |
 | WebAssembly (`wasm32` / WASI P1 & P2 Component, nightly `wasm64`) | SIMD128 16-lane UTF-16 (`+simd128`, optional `+relaxed-simd`, nightly `wasm64-simd`) or scalar | WASI P1 tests + WASI P2 WIT Component (`wit/world.wit`, zero WASI imports) via `jco` under Node.js, `wasm64` nightly check, clippy |
-| PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), LoongArch (`loongarch64`), RISC-V (`riscv64`) | scalar/SWAR on stable, `core::simd` on nightly (`portable-simd`) | big-endian PowerPC tests under QEMU |
+| PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), 32-bit ARM (`armv7`) | scalar/SWAR on stable, `core::simd` on nightly (`portable-simd`) | big-endian PowerPC tests under QEMU |
 
 The library has no OS-specific code: disabling default features requires only `core` (no
 allocator needed for validation, in-place, and buffer-target APIs). Enable `alloc` for
-`Cow`/`String`/`Vec` APIs, or `std` (default) for run-time CPU detection on x86 / x86-64.
-Windows and other operating systems use the same backends but are not tested in CI.
+`Cow`/`String`/`Vec` APIs, or `std` (default) for run-time CPU detection on x86 / x86-64,
+Linux `riscv64`, and Linux `loongarch64`.
 
 To test the Linux builds from a Mac, run the same commands in a container (Docker or
 OrbStack; `--platform linux/amd64` for x86-64), with a separate target directory:

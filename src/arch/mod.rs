@@ -6,9 +6,12 @@
 //! | `avx512`  | x86-64 with AVX-512F + AVX-512BW (+ VBMI), compile-time or run-time detected     |
 //! | `avx2`    | x86 / x86-64 with AVX2, chosen at compile time or detected at run time           |
 //! | `sse41`   | x86 / x86-64 with SSE4.1, chosen at compile time or detected at run time         |
+//! | `ssse3`   | x86 / x86-64 with SSSE3, chosen at compile time or detected at run time          |
 //! | `sse2`    | x86 / x86-64 baseline SSE2 (always available on x86-64, even in `no_std`)        |
-//! | `wasm`    | `wasm32` compiled with `-C target-feature=+simd128` (and optional `+relaxed-simd`)|
-//! | `portable`| other targets (`powerpc64`, `s390x`, `loongarch64`, `riscv64`, etc.) with `portable-simd` |
+//! | `rvv`     | RISC-V 64-bit (`riscv64`) with RVV 1.0 (`V`), compile-time or Linux `AT_HWCAP`   |
+//! | `lsx`     | `loongarch64` with LSX (`loongarch-simd`, Rust 1.101+)                           |
+//! | `wasm`    | `wasm32` / `wasm64` compiled with `-C target-feature=+simd128` (+ `relaxed-simd`)|
+//! | `portable`| other targets (`powerpc64`, `s390x`, etc.) with `portable-simd`                  |
 //! | scalar    | everything else                                                                  |
 //!
 //! The choice is made at compile time wherever possible, so on AArch64, WebAssembly with
@@ -30,10 +33,21 @@ pub(crate) mod avx2;
     any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
 ))]
 pub(crate) mod avx512;
+#[cfg(all(
+    target_arch = "loongarch64",
+    feature = "loongarch-simd",
+    any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+))]
+pub(crate) mod loongarch;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon;
 #[cfg(feature = "portable-simd")]
 pub(crate) mod portable;
+#[cfg(all(
+    target_arch = "riscv64",
+    any(target_feature = "v", all(target_os = "linux", feature = "std"))
+))]
+pub(crate) mod rvv;
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     any(target_feature = "sse2", feature = "std")
@@ -49,6 +63,17 @@ pub(crate) mod sse2;
     )
 ))]
 pub(crate) mod sse41;
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(
+        target_feature = "ssse3",
+        target_feature = "sse4.1",
+        target_feature = "avx2",
+        all(target_feature = "avx512f", target_feature = "avx512bw"),
+        feature = "std"
+    )
+))]
+pub(crate) mod ssse3;
 #[cfg(all(
     any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
     target_feature = "simd128"
@@ -69,9 +94,15 @@ pub enum Backend {
     Avx2,
     /// x86 / x86-64 SSE4.1 (includes SSSE3).
     Sse41,
+    /// x86 / x86-64 SSSE3 (`pshufb` / `palignr`, full 5-tier UTF-8 + 128-bit UTF-16).
+    Ssse3,
     /// x86 / x86-64 baseline SSE2 (full SIMD UTF-16 + ASCII-accelerated UTF-8).
     Sse2,
-    /// WebAssembly SIMD128 (`wasm32`, with optional `relaxed-simd`).
+    /// RISC-V 64-bit Vector Extension 1.0 (RVV, vector-length agnostic).
+    Rvv,
+    /// `loongarch64` LSX (128-bit SIMD).
+    Lsx,
+    /// WebAssembly SIMD128 (`wasm32` / `wasm64`, with optional `relaxed-simd`).
     WasmSimd128,
     /// The nightly `core::simd` API.
     Portable,
@@ -125,10 +156,38 @@ pub fn backend() -> Backend {
         }
         #[cfg(all(
             any(target_arch = "x86", target_arch = "x86_64"),
+            any(
+                target_feature = "ssse3",
+                target_feature = "sse4.1",
+                target_feature = "avx2",
+                all(target_feature = "avx512f", target_feature = "avx512bw"),
+                feature = "std"
+            )
+        ))]
+        if has_ssse3() {
+            return Backend::Ssse3;
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
             any(target_feature = "sse2", feature = "std")
         ))]
         if has_sse2() {
             return Backend::Sse2;
+        }
+        #[cfg(all(
+            target_arch = "riscv64",
+            any(target_feature = "v", all(target_os = "linux", feature = "std"))
+        ))]
+        if rvv::has_rvv() {
+            return Backend::Rvv;
+        }
+        #[cfg(all(
+            target_arch = "loongarch64",
+            feature = "loongarch-simd",
+            any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+        ))]
+        if loongarch::has_lsx() {
+            return Backend::Lsx;
         }
         #[cfg(feature = "portable-simd")]
         return Backend::Portable;
@@ -198,6 +257,29 @@ pub(crate) fn has_sse41() -> bool {
     }
 }
 
+/// `true` if SSSE3 can be used. Compile-time `true` when SSSE3 is enabled for the build.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(
+        target_feature = "ssse3",
+        target_feature = "sse4.1",
+        target_feature = "avx2",
+        all(target_feature = "avx512f", target_feature = "avx512bw"),
+        feature = "std"
+    )
+))]
+#[inline(always)]
+pub(crate) fn has_ssse3() -> bool {
+    #[cfg(target_feature = "ssse3")]
+    {
+        true
+    }
+    #[cfg(not(target_feature = "ssse3"))]
+    {
+        std::is_x86_feature_detected!("ssse3")
+    }
+}
+
 /// `true` if SSE2 can be used. Compile-time `true` on every x86-64 target.
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -221,7 +303,10 @@ macro_rules! call_best {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         return neon::$name $(::<$($c),*>)? ($($arg),*);
 
-        #[cfg(all(any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")), target_feature = "simd128"))]
+        #[cfg(all(
+            any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
+            target_feature = "simd128"
+        ))]
         return wasm::$name $(::<$($c),*>)? ($($arg),*);
 
         #[allow(unreachable_code)]
@@ -258,10 +343,38 @@ macro_rules! call_best {
             }
             #[cfg(all(
                 any(target_arch = "x86", target_arch = "x86_64"),
+                any(
+                    target_feature = "ssse3",
+                    target_feature = "sse4.1",
+                    target_feature = "avx2",
+                    all(target_feature = "avx512f", target_feature = "avx512bw"),
+                    feature = "std"
+                )
+            ))]
+            if has_ssse3() {
+                return ssse3::$name $(::<$($c),*>)? ($($arg),*);
+            }
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
                 any(target_feature = "sse2", feature = "std")
             ))]
             if has_sse2() {
                 return sse2::$name $(::<$($c),*>)? ($($arg),*);
+            }
+            #[cfg(all(
+                target_arch = "riscv64",
+                any(target_feature = "v", all(target_os = "linux", feature = "std"))
+            ))]
+            if rvv::has_rvv() {
+                return rvv::$name $(::<$($c),*>)? ($($arg),*);
+            }
+            #[cfg(all(
+                target_arch = "loongarch64",
+                feature = "loongarch-simd",
+                any(target_feature = "lsx", all(target_os = "linux", feature = "std"))
+            ))]
+            if loongarch::has_lsx() {
+                return loongarch::$name $(::<$($c),*>)? ($($arg),*);
             }
             #[cfg(feature = "portable-simd")]
             return portable::$name $(::<$($c),*>)? ($($arg),*);
@@ -348,7 +461,10 @@ mod tests {
             Backend::Avx512 => "avx512",
             Backend::Avx2 => "avx2",
             Backend::Sse41 => "sse4.1",
+            Backend::Ssse3 => "ssse3",
             Backend::Sse2 => "sse2",
+            Backend::Rvv => "rvv",
+            Backend::Lsx => "lsx",
             Backend::WasmSimd128 => "wasm-simd128",
             Backend::Portable => "portable",
             Backend::Scalar => "scalar",
@@ -396,8 +512,16 @@ mod tests {
 
         #[cfg(all(
             any(target_arch = "x86", target_arch = "x86_64"),
-            target_feature = "sse2",
+            target_feature = "ssse3",
             not(target_feature = "sse4.1"),
+            not(feature = "std")
+        ))]
+        assert_eq!(active, Backend::Ssse3);
+
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2",
+            not(target_feature = "ssse3"),
             not(feature = "std")
         ))]
         assert_eq!(active, Backend::Sse2);

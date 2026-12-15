@@ -54,6 +54,7 @@ jobs:
           - { name: Linux x86-64 (runtime detection), os: ubuntu-latest, args: "--workspace --all-targets", rustflags: "" }
           - { name: Linux x86-64 no_std zero-alloc (SSE2), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features", rustflags: "" }
           - { name: Linux x86-64 no_std alloc (SSE2), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features --features alloc", rustflags: "" }
+          - { name: Linux x86-64 (target-feature=+ssse3), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features --features alloc", rustflags: "-C target-feature=+ssse3" }
           - { name: Linux x86-64 (target-cpu=x86-64-v2), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features --features alloc", rustflags: "-C target-cpu=x86-64-v2" }
           # Only lint `rogue-unit` here so `bench/` build scripts are not compiled with AVX-512 on an AVX2 host.
           - { name: Linux x86-64 (target-cpu=x86-64-v4), os: ubuntu-latest, args: "-p rogue-unit --all-targets --no-default-features --features alloc", rustflags: "-C target-cpu=x86-64-v4" }
@@ -85,8 +86,10 @@ jobs:
         include:
           # Apple Silicon: the NEON backend, plus the scalar one through `__private`.
           - { name: macOS aarch64 (NEON), os: macos-latest, rustflags: "" }
-          # x86-64 with run-time detection: AVX-512/AVX2/SSE4.1 if the runner has them, plus scalar.
+          # x86-64 with run-time detection: AVX-512/AVX2/SSE4.1/SSSE3/SSE2 if the runner has them, plus scalar.
           - { name: Linux x86-64, os: ubuntu-latest, rustflags: "" }
+          # x86-64 with SSSE3 enabled at compile time (post-2006 CPUs without SSE4.1).
+          - { name: Linux x86-64 (target-feature=+ssse3), os: ubuntu-latest, rustflags: "-C target-feature=+ssse3" }
           # x86-64 with SSE4.1 enabled at compile time (`x86-64-v2` server baseline).
           - { name: Linux x86-64 (target-cpu=x86-64-v2), os: ubuntu-latest, rustflags: "-C target-cpu=x86-64-v2" }
           # x86-64 with AVX2 enabled at compile time: no run-time detection at all.
@@ -312,6 +315,108 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cross
       - run: cross test --target powerpc64-unknown-linux-gnu -p rogue-unit
+
+  riscv64-rvv:
+    name: RISC-V 64-bit RVV 1.0 (QEMU vlen=128 & vlen=256)
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
+      - name: Install riscv64 cross toolchain and QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-riscv64-linux-gnu qemu-user
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: riscv64gc-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy riscv64
+        run: |
+          cargo clippy --target riscv64gc-unknown-linux-gnu -p rogue-unit --all-targets
+          cargo clippy --target riscv64gc-unknown-linux-gnu -p rogue-unit --all-targets --no-default-features
+      - name: Test RVV 1.0 under QEMU (vlen=128, vlen=256, and scalar fallback)
+        env:
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+        run: |
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=128" \
+          cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=128" \
+          cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --test exhaustive -- \
+            utf8_random_differential utf16_random_differential utf16_interesting_sequences large_inputs
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=256" \
+          cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=256" \
+          cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --test exhaustive -- \
+            utf8_random_differential utf16_random_differential large_inputs
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=false" \
+          cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance
+
+  loongarch64-lsx:
+    name: LoongArch64 LSX (QEMU, nightly / Rust 1.101+)
+    runs-on: ubuntu-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
+      - name: Install loongarch64 cross toolchain and QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-loongarch64-linux-gnu qemu-user
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy
+          targets: loongarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy loongarch64 LSX
+        run: |
+          cargo clippy --target loongarch64-unknown-linux-gnu -p rogue-unit --all-targets --features loongarch-simd
+          RUSTFLAGS="-D warnings -C target-feature=+lsx" cargo clippy --target loongarch64-unknown-linux-gnu -p rogue-unit --all-targets --no-default-features --features loongarch-simd
+      - name: Test LoongArch64 LSX under QEMU
+        env:
+          CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER: loongarch64-linux-gnu-gcc
+          CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-loongarch64 -L /usr/loongarch64-linux-gnu
+        run: |
+          cargo test --target loongarch64-unknown-linux-gnu -p rogue-unit --features loongarch-simd --lib --test conformance
+          cargo test --target loongarch64-unknown-linux-gnu -p rogue-unit --features loongarch-simd --test exhaustive -- \
+            utf8_random_differential utf16_random_differential utf16_interesting_sequences large_inputs
+          RUSTFLAGS="-D warnings -C target-feature=+lsx" \
+          cargo test --target loongarch64-unknown-linux-gnu -p rogue-unit --no-default-features --features alloc,loongarch-simd --lib --test conformance
+
+  windows:
+    name: Windows x86-64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      # This repository uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Check out
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          TOKEN: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p rogue-unit --all-targets
+      - run: cargo test -p rogue-unit
+      - run: cargo test -p rogue-unit --no-default-features
+      - run: cargo test -p rogue-unit --no-default-features --features alloc
 
   docs:
     name: docs
