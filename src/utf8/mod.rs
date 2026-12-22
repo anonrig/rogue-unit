@@ -12,39 +12,18 @@ use alloc::{borrow::Cow, string::String};
 use core::{fmt, str};
 
 #[cfg_attr(
-    not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(
-            target_arch = "x86_64",
-            any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
-        ),
-        all(
-            any(target_arch = "x86", target_arch = "x86_64"),
-            any(
-                target_feature = "avx2",
-                target_feature = "sse4.1",
-                target_feature = "ssse3",
-                feature = "std"
-            )
-        ),
-        all(
-            target_arch = "loongarch64",
-            feature = "loongarch-simd",
-            any(
-                target_feature = "lsx",
-                target_feature = "lasx",
-                all(target_os = "linux", feature = "std")
-            )
-        ),
-        all(
-            any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
-            target_feature = "simd128"
-        ),
-        feature = "portable-simd"
-    )),
-    allow(dead_code, reason = "no full SIMD UTF-8 backend in this build")
+    not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64")),
+    allow(dead_code, reason = "not every build has a backend that uses it")
 )]
 pub(crate) mod simd;
+
+#[cfg(feature = "alloc")]
+#[cfg_attr(
+    not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64")),
+    allow(dead_code, reason = "not every build has a backend that uses it")
+)]
+pub(crate) mod lossy;
+pub(crate) mod scalar;
 mod stream;
 
 #[cfg(feature = "alloc")]
@@ -120,24 +99,34 @@ impl core::error::Error for Utf8Error {}
 #[must_use]
 #[inline]
 pub fn is_valid(bytes: &[u8]) -> bool {
-    if bytes.len() < SHORT && is_ascii_short(bytes) {
-        return true;
-    }
+    is_short_ascii(bytes) || is_valid_simd(bytes)
+}
+
+// Only the check for short ASCII strings is inlined into callers. Everything that takes longer than
+// a function call is in `*_simd`, so that short strings do not pay for its stack frame.
+
+#[inline(never)]
+fn is_valid_simd(bytes: &[u8]) -> bool {
     crate::arch::utf8_find_error_block(bytes).is_none()
 }
 
 /// Inputs shorter than this are checked for ASCII with plain integer loads first: for them,
-/// copying into a padded SIMD block costs more than the check itself.
-const SHORT: usize = 64;
+/// that costs less than even the setup of a SIMD check.
+const SHORT: usize = if crate::arch::UNALIGNED { 64 } else { 16 };
 
-/// `true` if `bytes` (shorter than [`SHORT`]) is all ASCII, using unrolled integer loads.
+/// `true` if `bytes` is shorter than [`SHORT`] and all ASCII, using unrolled integer loads.
 #[inline(always)]
-fn is_ascii_short(bytes: &[u8]) -> bool {
+fn is_short_ascii(bytes: &[u8]) -> bool {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     let len = bytes.len();
     let ptr = bytes.as_ptr();
+    if len >= SHORT {
+        // So that the code for shorter ones comes first: one more jump matters to them.
+        unlikely();
+        return false;
+    }
     // SAFETY: every `read_unaligned` is guarded by a length check on `len`.
-    unsafe {
+    let ascii = unsafe {
         if len >= 32 {
             let a = ptr.cast::<u64>().read_unaligned()
                 | ptr.add(8).cast::<u64>().read_unaligned()
@@ -166,8 +155,17 @@ fn is_ascii_short(bytes: &[u8]) -> bool {
         } else {
             true
         }
+    };
+    if !ascii {
+        unlikely();
     }
+    ascii
 }
+
+/// Marks the branch that it is called in as the less likely one.
+#[cold]
+#[inline(always)]
+pub(crate) const fn unlikely() {}
 
 /// `bytes` as a `&str` if it is valid UTF-8. Does not copy.
 ///
@@ -181,10 +179,15 @@ fn is_ascii_short(bytes: &[u8]) -> bool {
 /// ```
 #[inline]
 pub fn validate(bytes: &[u8]) -> Result<&str, Utf8Error> {
-    if bytes.len() < SHORT && is_ascii_short(bytes) {
+    if is_short_ascii(bytes) {
         // SAFETY: ASCII is valid UTF-8.
         return Ok(unsafe { str::from_utf8_unchecked(bytes) });
     }
+    validate_simd(bytes)
+}
+
+#[inline(never)]
+fn validate_simd(bytes: &[u8]) -> Result<&str, Utf8Error> {
     match crate::arch::utf8_find_error_block(bytes) {
         // SAFETY: the bytes were just validated.
         None => Ok(unsafe { str::from_utf8_unchecked(bytes) }),
@@ -305,11 +308,17 @@ pub const fn chunks(bytes: &[u8]) -> Utf8Chunks<'_> {
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn to_well_formed_into(bytes: &[u8], out: &mut String) {
-    if bytes.len() < SHORT && is_ascii_short(bytes) {
+    if is_short_ascii(bytes) {
         // SAFETY: ASCII is valid UTF-8.
         out.push_str(unsafe { str::from_utf8_unchecked(bytes) });
         return;
     }
+    to_well_formed_into_simd(bytes, out);
+}
+
+#[cfg(feature = "alloc")]
+#[inline(never)]
+fn to_well_formed_into_simd(bytes: &[u8], out: &mut String) {
     match crate::arch::utf8_find_error_block(bytes) {
         // SAFETY: the bytes were just validated.
         None => out.push_str(unsafe { str::from_utf8_unchecked(bytes) }),
@@ -339,74 +348,24 @@ pub fn to_well_formed_into(bytes: &[u8], out: &mut String) {
 #[must_use]
 #[inline]
 pub fn to_well_formed(bytes: &[u8]) -> Cow<'_, str> {
-    if bytes.len() < SHORT && is_ascii_short(bytes) {
+    if is_short_ascii(bytes) {
         // SAFETY: ASCII is valid UTF-8.
         return Cow::Borrowed(unsafe { str::from_utf8_unchecked(bytes) });
     }
+    to_well_formed_simd(bytes)
+}
+
+#[cfg(feature = "alloc")]
+#[inline(never)]
+fn to_well_formed_simd(bytes: &[u8]) -> Cow<'_, str> {
     match crate::arch::utf8_find_error_block(bytes) {
         // SAFETY: the bytes were just validated.
         None => Cow::Borrowed(unsafe { str::from_utf8_unchecked(bytes) }),
-        Some(block) => Cow::Owned(crate::arch::utf8_to_well_formed_slow(bytes, block)),
-    }
-}
-
-/// Scalar fallback for [`to_well_formed_into`] on targets without a SIMD backend.
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-#[cold]
-pub(crate) fn scalar_to_well_formed_into(
-    bytes: &[u8],
-    first_block: usize,
-    out: &mut alloc::vec::Vec<u8>,
-) {
-    out.reserve(bytes.len() + (bytes.len() >> 4).max(16) + 3);
-    let mut start = first_block.min(bytes.len());
-    if start > 0 {
-        let mut k = start - 1;
-        while k > 0 && is_continuation(bytes[k]) {
-            k -= 1;
-        }
-        start = k;
-    }
-    let Err((first_at, first_len)) = simd::scan_scalar_until_error(bytes, start) else {
-        simd::push_valid_and_replacement(out, bytes, false);
-        return;
-    };
-    simd::push_valid_and_replacement(out, &bytes[..first_at], true);
-    let Some(first_invalid) = first_len else {
-        return;
-    };
-    let mut pos = first_at + first_invalid;
-    while pos < bytes.len() {
-        match simd::scan_scalar_until_error(bytes, pos) {
-            Ok(()) => {
-                simd::push_valid_and_replacement(out, &bytes[pos..], false);
-                break;
-            }
-            Err((err_at, err_len)) => {
-                simd::push_valid_and_replacement(out, &bytes[pos..err_at], true);
-                let Some(invalid) = err_len else {
-                    break;
-                };
-                pos = err_at + invalid;
-            }
+        Some(block) => {
+            let mut out = alloc::vec::Vec::new();
+            crate::arch::utf8_to_well_formed_into(bytes, block, &mut out);
+            // SAFETY: `utf8_to_well_formed_into` only appends valid UTF-8 bytes and U+FFFD.
+            Cow::Owned(unsafe { String::from_utf8_unchecked(out) })
         }
     }
-}
-
-/// Scalar fallback for [`to_well_formed`] on targets without a SIMD backend.
-#[cfg(feature = "alloc")]
-#[allow(dead_code)]
-#[cold]
-pub(crate) fn scalar_to_well_formed_slow(bytes: &[u8], first_block: usize) -> String {
-    let mut out = alloc::vec::Vec::new();
-    scalar_to_well_formed_into(bytes, first_block, &mut out);
-    // SAFETY: every pushed span was validated as UTF-8 and every replacement is U+FFFD.
-    unsafe { String::from_utf8_unchecked(out) }
-}
-
-/// The scalar backend: the standard library's validator.
-#[allow(dead_code)]
-pub(crate) fn scalar_find_error_block(bytes: &[u8]) -> Option<usize> {
-    str::from_utf8(bytes).err().map(|error| error.valid_up_to())
 }

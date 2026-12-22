@@ -151,8 +151,8 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test AVX-512 + VBMI runtime detection (conformance)
-        run: cargo test -p rogue-unit --lib --test conformance --target x86_64-unknown-linux-gnu
+      - name: Test AVX-512 + VBMI runtime detection (conformance + allocations)
+        run: cargo test -p rogue-unit --lib --test conformance --test allocations --target x86_64-unknown-linux-gnu
       - name: Test AVX-512 baseline x86-64-v4 (conformance + differential)
         env:
           RUSTFLAGS: -D warnings -C target-cpu=x86-64-v4
@@ -175,7 +175,7 @@ jobs:
         run: |
           cargo test -p rogue-unit --lib --test conformance --no-default-features --features alloc --target x86_64-unknown-linux-gnu
           cargo test -p rogue-unit --test exhaustive --no-default-features --features alloc --target x86_64-unknown-linux-gnu -- \
-            utf8_random_differential large_inputs
+            utf8_random_differential utf16_random_differential large_inputs
 
   wasm:
     name: WebAssembly (wasm32 SIMD128)
@@ -346,7 +346,7 @@ jobs:
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
         run: |
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu max,v=true,vlen=128" \
-          cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance
+          cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --lib --test conformance --test allocations
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER="qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu max,v=true,vlen=128" \
           cargo test --target riscv64gc-unknown-linux-gnu -p rogue-unit --test exhaustive -- \
             utf8_random_differential utf16_random_differential utf16_interesting_sequences large_inputs
@@ -389,7 +389,7 @@ jobs:
           CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER: loongarch64-linux-gnu-gcc
           CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-loongarch64 -L /usr/loongarch64-linux-gnu
         run: |
-          cargo test --target loongarch64-unknown-linux-gnu -p rogue-unit --features loongarch-simd --lib --test conformance
+          cargo test --target loongarch64-unknown-linux-gnu -p rogue-unit --features loongarch-simd --lib --test conformance --test allocations
           cargo test --target loongarch64-unknown-linux-gnu -p rogue-unit --features loongarch-simd --test exhaustive -- \
             utf8_random_differential utf16_random_differential utf16_interesting_sequences large_inputs
           RUSTFLAGS="-D warnings -C target-feature=+lsx" \

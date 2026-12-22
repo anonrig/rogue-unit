@@ -63,10 +63,37 @@ pub fn backends() -> Vec<&'static Backend> {
     static PUBLIC: Backend = Backend {
         name: "public",
         utf8_is_valid: rogue_unit::utf8::is_valid,
+        utf8_validate: |bytes| rogue_unit::utf8::validate(bytes).map(|_| ()),
+        #[cfg(feature = "alloc")]
+        utf8_to_well_formed_into: |bytes, out| {
+            let mut string = String::from_utf8(std::mem::take(out)).unwrap();
+            rogue_unit::utf8::to_well_formed_into(bytes, &mut string);
+            *out = string.into_bytes();
+        },
         utf16_find_lone: rogue_unit::utf16::first_lone_surrogate,
         utf16_to_well_formed_into: rogue_unit::utf16::to_well_formed_into,
         utf16_to_well_formed_in_place: |s| {
             rogue_unit::utf16::to_well_formed_in_place(s);
+        },
+        utf16_swapped_find_lone: |bytes| {
+            let lone = if cfg!(target_endian = "little") {
+                rogue_unit::utf16::first_lone_surrogate_be_bytes(bytes)
+            } else {
+                rogue_unit::utf16::first_lone_surrogate_le_bytes(bytes)
+            };
+            lone.map(|offset| offset / 2)
+        },
+        utf16_swapped_to_well_formed_into: if cfg!(target_endian = "little") {
+            rogue_unit::utf16::to_well_formed_be_bytes_into
+        } else {
+            rogue_unit::utf16::to_well_formed_le_bytes_into
+        },
+        utf16_swapped_to_well_formed_in_place: |bytes| {
+            if cfg!(target_endian = "little") {
+                rogue_unit::utf16::to_well_formed_be_bytes_in_place(bytes);
+            } else {
+                rogue_unit::utf16::to_well_formed_le_bytes_in_place(bytes);
+            }
         },
     };
     let mut all = vec![&PUBLIC];
@@ -80,13 +107,26 @@ pub fn backends() -> Vec<&'static Backend> {
 /// Check every UTF-8 function of every backend against `core::str` on `bytes`.
 pub fn check_utf8(bytes: &[u8]) {
     let expected = std::str::from_utf8(bytes);
+    #[cfg(feature = "alloc")]
+    let expected_lossy = [b"pfx:", String::from_utf8_lossy(bytes).as_bytes()].concat();
     for backend in backends() {
+        let name = backend.name;
         assert_eq!(
             (backend.utf8_is_valid)(bytes),
             expected.is_ok(),
-            "{}: utf8_is_valid({bytes:02X?})",
-            backend.name
+            "{name}: utf8_is_valid({bytes:02X?})"
         );
+        assert_eq!(
+            (backend.utf8_validate)(bytes).map_err(|e| (e.valid_up_to(), e.error_len())),
+            expected.map(|_| ()).map_err(|e| (e.valid_up_to(), e.error_len())),
+            "{name}: utf8_validate({bytes:02X?})"
+        );
+        #[cfg(feature = "alloc")]
+        {
+            let mut out = b"pfx:".to_vec();
+            (backend.utf8_to_well_formed_into)(bytes, &mut out);
+            assert_eq!(out, expected_lossy, "{name}: utf8_to_well_formed_into({bytes:02X?})");
+        }
     }
     let actual = rogue_unit::utf8::validate(bytes);
     match (&expected, &actual) {
@@ -135,6 +175,7 @@ pub fn check_utf8(bytes: &[u8]) {
 pub fn check_utf16(s: &[u16]) {
     let expected_lone = spec_first_lone(s);
     let expected = spec_to_well_formed(s);
+    check_utf16_swapped(s, expected_lone, &expected);
     for backend in backends() {
         assert_eq!(
             (backend.utf16_find_lone)(s),
@@ -224,6 +265,28 @@ pub fn check_utf16(s: &[u16]) {
                 matches!(be_cow, std::borrow::Cow::Borrowed(b) if b.as_ptr() == be_unaligned.as_ptr())
             );
         }
+    }
+}
+
+/// Check every backend on `s` in the other byte order, starting at an odd address.
+fn check_utf16_swapped(s: &[u16], expected_lone: Option<usize>, expected: &[u16]) {
+    let swapped = |s: &[u16]| -> Vec<u8> {
+        std::iter::once(0xD8).chain(s.iter().flat_map(|u| u.swap_bytes().to_ne_bytes())).collect()
+    };
+    let (input, expected) = (swapped(s), swapped(expected));
+    for backend in backends() {
+        let name = backend.name;
+        assert_eq!(
+            (backend.utf16_swapped_find_lone)(&input[1..]),
+            expected_lone,
+            "{name}: swapped find_lone({s:04X?})"
+        );
+        let mut out = vec![0xD8; input.len()];
+        (backend.utf16_swapped_to_well_formed_into)(&input[1..], &mut out[1..]);
+        assert_eq!(out, expected, "{name}: swapped to_well_formed_into({s:04X?})");
+        let mut in_place = input.clone();
+        (backend.utf16_swapped_to_well_formed_in_place)(&mut in_place[1..]);
+        assert_eq!(in_place, expected, "{name}: swapped in_place({s:04X?})");
     }
 }
 

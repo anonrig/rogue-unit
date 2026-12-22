@@ -2,13 +2,14 @@
 //!
 //! | Backend   | Used on                                                                          |
 //! |-----------|----------------------------------------------------------------------------------|
-//! | `neon`    | AArch64 (little- and big-endian; always: NEON is part of the baseline)           |
+//! | `neon`    | little-endian AArch64 (always: NEON is part of the baseline)                     |
 //! | `avx512`  | x86-64 with AVX-512F + AVX-512BW (+ VBMI), compile-time or run-time detected     |
 //! | `avx2`    | x86 / x86-64 with AVX2, chosen at compile time or detected at run time           |
 //! | `sse41`   | x86 / x86-64 with SSE4.1, chosen at compile time or detected at run time         |
 //! | `ssse3`   | x86 / x86-64 with SSSE3, chosen at compile time or detected at run time          |
 //! | `sse2`    | x86 / x86-64 baseline SSE2 (always available on x86-64, even in `no_std`)        |
 //! | `rvv`     | RISC-V 64-bit (`riscv64`) with RVV 1.0 (`V`), compile-time or Linux `AT_HWCAP`   |
+//! | `lasx`    | `loongarch64` with LASX (`loongarch-simd`, Rust 1.101+)                          |
 //! | `lsx`     | `loongarch64` with LSX (`loongarch-simd`, Rust 1.101+)                           |
 //! | `wasm`    | `wasm32` / `wasm64` compiled with `-C target-feature=+simd128` (+ `relaxed-simd`)|
 //! | `portable`| other targets (`powerpc64`, `s390x`, etc.) with `portable-simd`                  |
@@ -18,6 +19,155 @@
 //! SIMD128, and x86/x86-64 built with a target CPU enabled, the public functions call the
 //! SIMD code directly, with no indirection. Run-time detection costs one cached atomic load
 //! and a predictable branch.
+
+use crate::utf8::Utf8Error;
+
+/// If the CPU has unaligned loads and stores. Others (e.g. many RISC-V ones) need 15 instructions
+/// to do the same, so scalar code should prefer aligned words there.
+pub(crate) const UNALIGNED: bool = cfg!(any(
+    target_arch = "aarch64",
+    target_arch = "arm64ec",
+    target_arch = "loongarch64",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_family = "wasm",
+));
+
+/// The UTF-8 entry points of a backend: the generic kernels for its vector `$V`.
+///
+/// `$attr` is `inline(always)` for backends whose CPU features the target always has. Others need
+/// `target_feature`, with which a function can only be inlined into one that has it too.
+#[allow(unused_macros, reason = "some targets have no backend that uses it")]
+macro_rules! utf8_backend {
+    // `Utf8Vector::find_error_from`, for the `impl` of that trait.
+    (@out_of_line $V:ty $(, $feature:meta)?) => {
+        #[inline(always)]
+        unsafe fn find_error_from(ptr: *const u8, len: usize, start: usize) -> usize {
+            #[inline(never)]
+            $(#[$feature])?
+            unsafe fn out_of_line(ptr: *const u8, len: usize, start: usize) -> usize {
+                // SAFETY: forwarded from the caller.
+                unsafe { $crate::utf8::simd::find_error_from_inline::<$V>(ptr, len, start) }
+            }
+            // SAFETY: forwarded from the caller.
+            unsafe { out_of_line(ptr, len, start) }
+        }
+    };
+    ($V:ty, $(#[$attr:meta])+) => {
+        /// See [`crate::utf8::simd::find_error_block`].
+        ///
+        /// # Safety
+        /// The CPU must support this backend.
+        $(#[$attr])+
+        pub(crate) unsafe fn utf8_find_error_block(bytes: &[u8]) -> Option<usize> {
+            // SAFETY: forwarded from the caller.
+            unsafe { $crate::utf8::simd::find_error_block::<$V>(bytes) }
+        }
+
+        /// See [`crate::utf8::simd::locate_error`].
+        ///
+        /// # Safety
+        /// The CPU must support this backend.
+        $(#[$attr])+
+        pub(crate) unsafe fn utf8_locate_error(bytes: &[u8], block: usize) -> $crate::Utf8Error {
+            // SAFETY: forwarded from the caller.
+            unsafe { $crate::utf8::simd::locate_error::<$V>(bytes, block) }
+        }
+
+        /// See [`crate::utf8::lossy::to_well_formed_into`].
+        ///
+        /// # Safety
+        /// The CPU must support this backend.
+        #[cfg(feature = "alloc")]
+        $(#[$attr])+
+        pub(crate) unsafe fn utf8_to_well_formed_into(
+            bytes: &[u8],
+            block: usize,
+            out: &mut alloc::vec::Vec<u8>,
+        ) {
+            // SAFETY: forwarded from the caller.
+            unsafe { $crate::utf8::lossy::to_well_formed_into::<$V>(bytes, block, out) }
+        }
+    };
+}
+
+/// The UTF-16 entry points of a backend, like [`utf8_backend`]. The vectors after `$V` are for
+/// inputs shorter than it, in order. The last one must have at most 8 lanes.
+#[allow(unused_macros, reason = "some targets have no backend that uses it")]
+macro_rules! utf16_backend {
+    // `Utf16Vector::find_lone_from`, for the `impl` of that trait.
+    (@out_of_line $V:ty $(, $feature:meta)?) => {
+        #[inline(always)]
+        unsafe fn find_lone_from(ptr: *const u16, len: usize, at: usize) -> usize {
+            #[inline(never)]
+            $(#[$feature])?
+            unsafe fn out_of_line<const LE: bool>(ptr: *const u16, len: usize, at: usize) -> usize {
+                // SAFETY: forwarded from the caller.
+                unsafe { $crate::utf16::simd::find_lone_from_inline::<LE, $V>(ptr, len, at) }
+            }
+            // SAFETY: forwarded from the caller.
+            unsafe { out_of_line::<LE>(ptr, len, at) }
+        }
+    };
+    ($V:ty $(| $short:ty)*, $(#[$attr:meta])+) => {
+        /// See [`crate::utf16::scalar::find_lone`].
+        ///
+        /// # Safety
+        /// `ptr` must be valid for reading `len` code units. The CPU must support this backend.
+        $(#[$attr])+
+        pub(crate) unsafe fn utf16_find_lone<const LE: bool>(
+            ptr: *const u16,
+            len: usize,
+        ) -> Option<usize> {
+            use $crate::{utf8::simd::{NONE, found}, utf16::simd::{Utf16Vector, skip_clean}};
+            // SAFETY: forwarded from the caller.
+            unsafe {
+                let at = if len >= <$V as Utf16Vector<LE>>::LANES {
+                    skip_clean::<LE, $V>(ptr, len)
+                } $(else if len >= <$short as Utf16Vector<LE>>::LANES {
+                    skip_clean::<LE, $short>(ptr, len)
+                })* else {
+                    return $crate::utf16::scalar::find_lone_short::<LE>(ptr, len);
+                };
+                // This is the only call that is not inlined, so the paths without it do not need
+                // a stack frame.
+                if at == NONE {
+                    None
+                } else {
+                    found(<$V as Utf16Vector<LE>>::find_lone_from(ptr, len, at))
+                }
+            }
+        }
+
+        /// See [`crate::utf16::simd::fix`].
+        ///
+        /// # Safety
+        /// Same as [`crate::utf16::simd::fix`], for this backend.
+        $(#[$attr])+
+        pub(crate) unsafe fn utf16_fix<const LE: bool, const IN_PLACE: bool>(
+            src: *const u16,
+            dst: *mut u16,
+            len: usize,
+            start: usize,
+        ) {
+            use $crate::utf16::simd::{Utf16Vector, fix};
+            // SAFETY: forwarded from the caller.
+            unsafe {
+                if len - start >= <$V as Utf16Vector<LE>>::LANES {
+                    return fix::<LE, $V, IN_PLACE>(src, dst, len, start);
+                }
+                $(
+                    if len - start >= <$short as Utf16Vector<LE>>::LANES {
+                        return fix::<LE, $short, IN_PLACE>(src, dst, len, start);
+                    }
+                )*
+                $crate::utf16::scalar::fix_short::<LE, IN_PLACE>(src, dst, len, start);
+            }
+        }
+    };
+}
 
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -49,7 +199,7 @@ pub(crate) mod lasx;
     )
 ))]
 pub(crate) mod loongarch;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 pub(crate) mod neon;
 #[cfg(feature = "portable-simd")]
 pub(crate) mod portable;
@@ -58,6 +208,8 @@ pub(crate) mod portable;
     any(target_feature = "v", all(target_os = "linux", feature = "std"))
 ))]
 pub(crate) mod rvv;
+#[allow(dead_code, reason = "the fallback, and always tested")]
+pub(crate) mod scalar;
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     any(target_feature = "sse2", feature = "std")
@@ -90,13 +242,11 @@ pub(crate) mod ssse3;
 ))]
 pub(crate) mod wasm;
 
-use crate::{utf8, utf16};
-
 /// The implementation the public functions use on this machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Backend {
-    /// AArch64 NEON.
+    /// Little-endian AArch64 NEON.
     Neon,
     /// x86-64 AVX-512 (AVX-512F + AVX-512BW, with optional AVX-512 VBMI acceleration).
     Avx512,
@@ -104,9 +254,9 @@ pub enum Backend {
     Avx2,
     /// x86 / x86-64 SSE4.1 (includes SSSE3).
     Sse41,
-    /// x86 / x86-64 SSSE3 (`pshufb` / `palignr`, full 5-tier UTF-8 + 128-bit UTF-16).
+    /// x86 / x86-64 SSSE3.
     Ssse3,
-    /// x86 / x86-64 baseline SSE2 (full SIMD UTF-16 + ASCII-accelerated UTF-8).
+    /// x86 / x86-64 baseline SSE2.
     Sse2,
     /// RISC-V 64-bit Vector Extension 1.0 (RVV, vector-length agnostic).
     Rvv,
@@ -125,7 +275,7 @@ pub enum Backend {
 /// The implementation the public functions use on this machine.
 #[must_use]
 pub fn backend() -> Backend {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     return Backend::Neon;
 
     #[cfg(all(
@@ -323,8 +473,8 @@ pub(crate) fn has_sse2() -> bool {
 
 /// Calls `$name` on the best available backend.
 macro_rules! call_best {
-    ($name:ident $(::<$($c:ident),*>)? ($($arg:ident),*), scalar = $scalar:path) => {{
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    ($name:ident $(::<$($c:ident),*>)? ($($arg:ident),*)) => {{
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
         return neon::$name $(::<$($c),*>)? ($($arg),*);
 
         #[cfg(all(
@@ -415,78 +565,52 @@ macro_rules! call_best {
             #[cfg(feature = "portable-simd")]
             return portable::$name $(::<$($c),*>)? ($($arg),*);
             #[allow(unreachable_code)]
-            $scalar($($arg),*)
+            scalar::$name $(::<$($c),*>)? ($($arg),*)
         }
     }};
 }
 
-/// See [`utf8::simd::find_error_block`].
+/// See [`crate::utf8::simd::find_error_block`].
 #[inline(always)]
 pub(crate) fn utf8_find_error_block(bytes: &[u8]) -> Option<usize> {
     // SAFETY: each backend is only called where the CPU supports it.
-    #[allow(unused_unsafe)]
-    unsafe {
-        call_best!(utf8_find_error_block(bytes), scalar = utf8::scalar_find_error_block)
-    }
+    unsafe { call_best!(utf8_find_error_block(bytes)) }
 }
 
-/// See [`utf8::simd::locate_error_simd`].
+/// See [`crate::utf8::simd::locate_error`].
 #[cold]
 #[inline(never)]
-pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> utf8::Utf8Error {
+pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> Utf8Error {
     // SAFETY: each backend is only called where the CPU supports it.
-    #[allow(unused_unsafe)]
-    unsafe {
-        call_best!(utf8_locate_error(bytes, block), scalar = utf8::locate_error_scalar)
-    }
+    unsafe { call_best!(utf8_locate_error(bytes, block)) }
 }
 
-/// See [`utf8::simd::to_well_formed_streaming_into`].
+/// See [`crate::utf8::lossy::to_well_formed_into`].
 #[cfg(feature = "alloc")]
 #[cold]
 #[inline(never)]
-pub(crate) fn utf8_to_well_formed_into(
-    bytes: &[u8],
-    first_block: usize,
-    out: &mut alloc::vec::Vec<u8>,
-) {
+pub(crate) fn utf8_to_well_formed_into(bytes: &[u8], block: usize, out: &mut alloc::vec::Vec<u8>) {
     // SAFETY: each backend is only called where the CPU supports it.
-    #[allow(unused_unsafe)]
-    unsafe {
-        call_best!(
-            utf8_to_well_formed_into(bytes, first_block, out),
-            scalar = utf8::scalar_to_well_formed_into
-        );
-    }
+    unsafe { call_best!(utf8_to_well_formed_into(bytes, block, out)) }
 }
 
-/// See [`utf8::simd::to_well_formed_streaming_into`].
-#[cfg(feature = "alloc")]
-#[cold]
-#[inline(never)]
-pub(crate) fn utf8_to_well_formed_slow(bytes: &[u8], first_block: usize) -> alloc::string::String {
-    let mut out = alloc::vec::Vec::new();
-    utf8_to_well_formed_into(bytes, first_block, &mut out);
-    // SAFETY: every byte appended by `utf8_to_well_formed_into` is valid UTF-8.
-    unsafe { alloc::string::String::from_utf8_unchecked(out) }
-}
-
-/// See [`utf16::simd::find_lone`].
-#[inline(always)]
-pub(crate) fn utf16_find_lone(s: &[u16]) -> Option<usize> {
-    // SAFETY: each backend is only called where the CPU supports it.
-    #[allow(unused_unsafe)]
-    unsafe {
-        call_best!(utf16_find_lone(s), scalar = utf16::scalar::find_lone)
-    }
-}
-
-/// See [`utf16::simd::fix`].
+/// See [`crate::utf16::scalar::find_lone`].
 ///
 /// # Safety
-/// Same as [`utf16::simd::fix`], minus the CPU requirement.
+/// `ptr` must be valid for reading `len` code units.
 #[inline(always)]
-pub(crate) unsafe fn utf16_fix<const IN_PLACE: bool>(
+pub(crate) unsafe fn utf16_find_lone<const LE: bool>(ptr: *const u16, len: usize) -> Option<usize> {
+    // SAFETY: each backend is only called where the CPU supports it; the pointer requirement
+    // is forwarded from the caller.
+    unsafe { call_best!(utf16_find_lone::<LE>(ptr, len)) }
+}
+
+/// See [`crate::utf16::simd::fix`].
+///
+/// # Safety
+/// Same as [`crate::utf16::simd::fix`], minus the CPU requirement.
+#[inline(always)]
+pub(crate) unsafe fn utf16_fix<const LE: bool, const IN_PLACE: bool>(
     src: *const u16,
     dst: *mut u16,
     len: usize,
@@ -494,7 +618,7 @@ pub(crate) unsafe fn utf16_fix<const IN_PLACE: bool>(
 ) {
     // SAFETY: each backend is only called where the CPU supports it; the pointer
     // requirements are forwarded from the caller.
-    unsafe { call_best!(utf16_fix::<IN_PLACE>(src, dst, len, start), scalar = utf16::scalar::fix) }
+    unsafe { call_best!(utf16_fix::<LE, IN_PLACE>(src, dst, len, start)) }
 }
 
 #[cfg(all(test, feature = "alloc"))]
@@ -526,7 +650,7 @@ mod tests {
             "backend() = {active:?} ({active_name}) not in __private::available()"
         );
 
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
         assert_eq!(active, Backend::Neon);
 
         #[cfg(all(
