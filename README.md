@@ -52,19 +52,19 @@ Rust 1.100, `lto = "fat"`, `codegen-units = 1`). In each row, the fastest result
 
 | task (64 KiB / 32 Ki units) | rogue-unit | best competitor | vs. `std` |
 |---|---:|---:|---:|
-| UTF-8 validation, Latin text | **31.0** | 13.8 (simdutf8::basic) | 8.3× |
-| UTF-8 validation, CJK text | **22.5** | 13.8 (simdutf) | 9.6× |
-| UTF-8 validation, ASCII | **179** | 178 (simdutf8::compat) | 3.2× |
-| `isWellFormed`, no surrogates | **155** | 51.2 (simdutf) | 19.4× |
-| `isWellFormed`, emoji | **69.0** | 31.7 (simdutf) | 9.7× |
-| `toWellFormed`, well-formed input | **61.8** | 27.7 (simdutf) | 51× |
-| `toWellFormed`, a lone surrogate every 256 units | **49.5** | 19.2 (simdutf) | 42× |
+| UTF-8 validation, Latin text | **41.5** | 13.7 (simdutf) | 11.1× |
+| UTF-8 validation, CJK text | **27.5** | 13.5 (simdutf8::compat) | 11.2× |
+| UTF-8 validation, ASCII | **189** | 189 (simdutf8::compat) | 3.1× |
+| `isWellFormed`, no surrogates | **164** | 60.6 (simdutf) | 20.3× |
+| `isWellFormed`, emoji | **79.6** | 45.3 (simdutf) | 8.8× |
+| `toWellFormed`, well-formed input | **77.2** | 45.3 (simdutf) | 59× |
+| `toWellFormed`, a lone surrogate every 256 units | **55.5** | 28.4 (simdutf) | 46× |
 
 ### Competitors
 
 - [`std`](https://doc.rust-lang.org/std/str/fn.from_utf8.html): the Rust standard library
   (`str::from_utf8`, `char::decode_utf16`, `String::from_utf8_lossy`).
-- [simdutf](https://github.com/simdutf/simdutf) 7.7.1: the C++ library used by Node.js,
+- [simdutf](https://github.com/simdutf/simdutf) 9.6.0: the C++ library used by Node.js,
   Bun and WebKit. It is compiled with `-O3` and called through a thin `extern "C"` shim
   (`bench/cpp/shim.cpp`), and selects its NEON kernels at run time, as in production.
 - [simdutf8](https://github.com/rusticstuff/simdutf8) 0.1.5: a Rust port of the same UTF-8
@@ -93,46 +93,46 @@ competitor can look fast by being wrong.
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | **31.73** | 11.58 | 7.10 | 10.89 | 10.43 | 11.22 |
-| 1 KiB | **159** | 130 | 88.15 | 140 | 140 | 52.96 |
-| 64 KiB | **179** | 159 | 109 | 164 | **178** | 55.08 |
-| 1 MiB | 114 | 113 | 110 | **117** | 115 | 56.64 |
+| 32 B | **31.90** | 11.57 | 6.83 | 12.70 | 11.70 | 12.07 |
+| 1 KiB | **182** | 138 | 146 | 151 | 146 | 54.56 |
+| 64 KiB | **189** | 180 | **188** | 182 | **189** | 61.22 |
+| 1 MiB | 125 | **126** | **126** | 123 | 118 | 56.33 |
 
 #### `latin`
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | **9.35** | 3.62 | 5.07 | 2.63 | 2.64 | 2.65 |
-| 1 KiB | **27.63** | 13.01 | 13.66 | 13.37 | 13.26 | 3.59 |
-| 64 KiB | **31.04** | 13.31 | 13.71 | 13.76 | 13.42 | 3.76 |
-| 1 MiB | **30.17** | 13.40 | 13.75 | 13.79 | 13.42 | 3.71 |
+| 32 B | **11.64** | 3.49 | 5.02 | 2.66 | 2.66 | 2.71 |
+| 1 KiB | **30.93** | 13.35 | 13.52 | 13.79 | 13.40 | 3.61 |
+| 64 KiB | **41.46** | 13.22 | 13.74 | 13.66 | 13.50 | 3.72 |
+| 1 MiB | **40.30** | 13.46 | 13.80 | 13.85 | 13.47 | 3.62 |
 
 #### `cyrillic`
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | **9.82** | 2.54 | 5.05 | 2.97 | 2.99 | 2.83 |
-| 1 KiB | **27.65** | 13.24 | 13.32 | 13.64 | 12.29 | 2.88 |
-| 64 KiB | **30.99** | 13.11 | 13.75 | 13.59 | 13.38 | 2.92 |
-| 1 MiB | **30.15** | 13.41 | 12.83 | 13.15 | 13.21 | 2.92 |
+| 32 B | **11.55** | 2.48 | 4.59 | 2.79 | 2.92 | 2.84 |
+| 1 KiB | **30.90** | 13.38 | 13.59 | 13.76 | 13.37 | 2.93 |
+| 64 KiB | **41.65** | 13.43 | 13.75 | 13.84 | 13.47 | 2.96 |
+| 1 MiB | **40.02** | 13.04 | 13.81 | 13.71 | 13.37 | 2.74 |
 
 #### `cjk`
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | **8.01** | 2.23 | 4.16 | 2.10 | 2.18 | 2.05 |
-| 1 KiB | **20.94** | 12.69 | 13.62 | 13.68 | 13.26 | 2.29 |
-| 64 KiB | **22.54** | 13.34 | 13.80 | 13.77 | 13.43 | 2.34 |
-| 1 MiB | **22.96** | 13.07 | 13.80 | 13.68 | 13.40 | 2.26 |
+| 32 B | **10.88** | 3.87 | 4.05 | 2.38 | 2.17 | 2.32 |
+| 1 KiB | **22.74** | 13.35 | 13.46 | 13.78 | 13.29 | 2.48 |
+| 64 KiB | **27.52** | 13.46 | 13.47 | 13.26 | 13.48 | 2.46 |
+| 1 MiB | **27.36** | 13.51 | 13.81 | 13.78 | 13.48 | 2.21 |
 
 #### `emoji`
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | **9.72** | 3.12 | 5.09 | 3.19 | 2.66 | 2.95 |
-| 1 KiB | **13.84** | 13.27 | 13.25 | 13.49 | 13.33 | 3.05 |
-| 64 KiB | **15.43** | 13.29 | 13.81 | 13.20 | 13.44 | 2.98 |
-| 1 MiB | **15.63** | 13.40 | 13.80 | 13.77 | 13.44 | 3.30 |
+| 32 B | **11.67** | 2.79 | 5.09 | 3.46 | 3.13 | 3.17 |
+| 1 KiB | **16.97** | 12.18 | 13.17 | 13.70 | 13.35 | 3.27 |
+| 64 KiB | **19.45** | 13.38 | 13.79 | 13.71 | 13.39 | 3.23 |
+| 1 MiB | **19.47** | 13.45 | 13.77 | 13.86 | 13.47 | 3.30 |
 
 #### `mixed`
 
@@ -141,10 +141,10 @@ short-ASCII path.
 
 | input | **rogue-unit** | encoding_rs | simdutf (C++) | simdutf8::basic | simdutf8::compat | std |
 |---|---:|---:|---:|---:|---:|---:|
-| 32 B | **31.94** | 11.64 | 7.52 | 11.63 | 11.87 | 11.24 |
-| 1 KiB | **14.24** | 13.23 | 13.53 | 13.64 | 13.28 | 2.88 |
-| 64 KiB | **15.65** | 13.46 | 13.78 | 13.81 | 13.45 | 2.78 |
-| 1 MiB | **15.55** | 13.44 | 13.80 | 13.80 | 13.43 | 2.95 |
+| 32 B | **31.94** | 11.63 | 7.56 | 12.47 | 12.79 | 12.75 |
+| 1 KiB | **16.16** | 13.28 | 13.50 | 13.60 | 13.31 | 2.87 |
+| 64 KiB | **19.12** | 13.38 | 13.81 | 13.79 | 13.42 | 2.76 |
+| 1 MiB | **18.77** | 13.40 | 13.79 | 13.76 | 13.43 | 2.90 |
 
 ### UTF-8 lossy decoding: `utf8::to_well_formed`, like `TextDecoder` (64 KiB `mixed`)
 
@@ -153,9 +153,9 @@ the output.
 
 | input | **rogue-unit** | encoding_rs | std |
 |---|---:|---:|---:|
-| error-every-4KiB | **12.04** | 10.27 | 2.72 |
-| error-every-64B | **3.79** | 1.43 | 1.98 |
-| valid | **15.62** | 12.72 | 2.84 |
+| error-every-4KiB | **15.28** | 10.36 | 2.74 |
+| error-every-64B | **4.67** | 1.50 | 2.01 |
+| valid | **19.25** | 13.46 | 2.83 |
 
 ### UTF-16 `isWellFormed`
 
@@ -163,37 +163,37 @@ the output.
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **25.64** | 10.09 | 5.33 | 13.28 | 5.56 |
-| 512 units | **148** | 17.77 | 5.18 | 43.15 | 7.44 |
-| 32 Kiunits | **155** | 18.23 | 5.88 | 51.19 | 7.98 |
-| 512 Kiunits | **120** | 18.20 | 5.96 | 42.62 | 7.97 |
+| 16 units | **31.92** | 10.02 | 5.37 | 10.63 | 5.79 |
+| 512 units | **162** | 17.78 | 5.28 | 51.12 | 7.53 |
+| 32 Kiunits | **164** | 18.32 | 5.95 | 60.60 | 8.08 |
+| 512 Kiunits | **125** | 17.98 | 5.99 | 60.14 | 8.07 |
 
 #### `cjk`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **27.32** | 10.19 | 5.25 | 13.22 | 5.52 |
-| 512 units | **148** | 17.74 | 5.21 | 34.29 | 7.41 |
-| 32 Kiunits | **153** | 18.24 | 5.99 | 42.38 | 7.98 |
-| 512 Kiunits | **118** | 17.32 | 5.96 | 41.44 | 7.95 |
+| 16 units | **31.83** | 9.86 | 5.35 | 10.27 | 5.95 |
+| 512 units | **160** | 17.80 | 5.24 | 51.27 | 7.38 |
+| 32 Kiunits | **161** | 18.27 | 6.05 | 60.70 | 8.11 |
+| 512 Kiunits | **124** | 18.12 | 6.04 | 59.55 | 8.08 |
 
 #### `emoji`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **22.19** | 5.50 | 6.39 | 11.65 | 6.39 |
-| 512 units | **57.33** | 7.17 | 7.25 | 28.06 | 6.86 |
-| 32 Kiunits | **68.96** | 7.42 | 7.53 | 31.68 | 7.08 |
-| 512 Kiunits | **70.04** | 7.11 | 7.52 | 27.21 | 7.11 |
+| 16 units | **25.48** | 5.55 | 6.00 | 9.82 | 8.52 |
+| 512 units | **59.77** | 7.09 | 7.32 | 40.03 | 7.79 |
+| 32 Kiunits | **79.64** | 7.49 | 7.55 | 45.31 | 9.04 |
+| 512 Kiunits | **81.21** | 7.49 | 7.59 | 45.03 | 8.94 |
 
 #### `mixed`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **27.68** | 9.84 | 5.32 | 13.56 | 5.43 |
-| 512 units | **57.92** | 15.37 | 6.02 | 29.51 | 6.64 |
-| 32 Kiunits | **69.78** | 15.55 | 6.01 | 29.36 | 6.63 |
-| 512 Kiunits | **65.58** | 14.81 | 5.93 | 26.67 | 5.96 |
+| 16 units | **31.78** | 10.02 | 5.41 | 9.99 | 5.88 |
+| 512 units | **58.78** | 15.51 | 5.23 | 40.45 | 6.91 |
+| 32 Kiunits | **79.75** | 15.68 | 6.08 | 45.67 | 6.89 |
+| 512 Kiunits | **79.23** | 15.62 | 6.02 | 45.58 | 6.85 |
 
 ### UTF-16 `toWellFormed` (32 Ki code units)
 
@@ -204,25 +204,25 @@ equivalent is to validate first, then allocate and convert only if the input is 
 
 | input | **rogue-unit (Cow)** | simdutf (C++) validate+convert | std (collect) |
 |---|---:|---:|---:|
-| lone-every-16 | **25.73** | 14.44 | 1.04 |
-| lone-every-256 | **49.50** | 19.19 | 1.17 |
-| lone-every-4096 | **49.85** | 19.14 | 1.16 |
-| valid-ascii | **99.17** | 36.69 | 1.20 |
-| valid-cjk | **131** | 43.67 | 1.20 |
-| valid-emoji | **56.63** | 27.56 | 1.34 |
-| valid-mixed | **61.78** | 27.65 | 1.20 |
+| lone-every-16 | **28.49** | 21.07 | 1.15 |
+| lone-every-256 | **55.53** | 28.35 | 1.22 |
+| lone-every-4096 | **53.79** | 29.10 | 1.25 |
+| valid-ascii | **163** | 61.20 | 1.32 |
+| valid-cjk | **163** | 60.93 | 1.34 |
+| valid-emoji | **79.99** | 45.35 | 1.36 |
+| valid-mixed | **77.22** | 45.33 | 1.30 |
 
 #### Into a caller-provided buffer (every code unit is written)
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| lone-every-16 | **27.72** | 5.50 | 2.64 | 18.02 | 2.04 |
-| lone-every-256 | **53.05** | 9.51 | 3.10 | 25.49 | 2.33 |
-| lone-every-4096 | **58.12** | 11.23 | 3.34 | 29.44 | 2.47 |
-| valid-ascii | **102** | 14.06 | 7.09 | 31.11 | 2.63 |
-| valid-cjk | **101** | 14.18 | 3.71 | 30.97 | 2.82 |
-| valid-emoji | **59.97** | 6.54 | 5.68 | 31.09 | 2.27 |
-| valid-mixed | **55.90** | 9.92 | 3.43 | 28.62 | 2.29 |
+| lone-every-16 | 32.64 | 6.79 | 3.12 | **35.31** | 2.24 |
+| lone-every-256 | **62.90** | 11.08 | 3.26 | 58.42 | 2.43 |
+| lone-every-4096 | **62.19** | 12.89 | 3.54 | 61.27 | 2.52 |
+| valid-ascii | 104 | 15.54 | 6.76 | **106** | 3.40 |
+| valid-cjk | **119** | 15.65 | 3.78 | 108 | 3.37 |
+| valid-emoji | **78.81** | 7.07 | 6.53 | 67.43 | 2.60 |
+| valid-mixed | **79.74** | 13.64 | 3.64 | 66.46 | 2.56 |
 
 #### In place
 
@@ -231,13 +231,13 @@ timed region.
 
 | input | **rogue-unit** | encoding_rs |
 |---|---:|---:|
-| lone-every-16 | **26.52** | 6.64 |
-| lone-every-256 | **55.41** | 11.59 |
-| lone-every-4096 | **55.22** | 12.92 |
-| valid-ascii | **108** | 16.38 |
-| valid-cjk | **106** | 16.32 |
-| valid-emoji | **63.10** | 6.86 |
-| valid-mixed | **64.61** | 14.07 |
+| lone-every-16 | **31.00** | 7.16 |
+| lone-every-256 | **61.94** | 12.37 |
+| lone-every-4096 | **58.25** | 14.20 |
+| valid-ascii | **115** | 18.08 |
+| valid-cjk | **113** | 18.02 |
+| valid-emoji | **79.93** | 7.47 |
+| valid-mixed | **78.93** | 15.32 |
 
 ### Backends compared
 
@@ -250,24 +250,24 @@ API. To run them: `cargo +nightly bench -p rogue-unit-bench --features portable-
 
 | input | neon | portable | scalar |
 |---|---:|---:|---:|
-| ascii | 159 | **163** | 58.84 |
-| cjk | **20.78** | 19.67 | 2.07 |
-| mixed | 13.90 | **14.14** | 2.65 |
+| ascii | **190** | **190** | 103 |
+| cjk | **27.79** | 27.62 | 3.66 |
+| mixed | **19.25** | 11.97 | 4.53 |
 
 #### UTF-16 `isWellFormed` (32 Ki units)
 
 | input | neon | portable | scalar |
 |---|---:|---:|---:|
-| ascii | **141** | 93.86 | 22.93 |
-| emoji | **61.76** | 35.68 | 3.98 |
-| mixed | **59.63** | 34.36 | 17.77 |
+| ascii | **164** | 158 | 36.72 |
+| emoji | **80.67** | 70.14 | 13.10 |
+| mixed | **79.80** | 69.93 | 28.72 |
 
 #### UTF-16 `toWellFormed` into a buffer (32 Ki units)
 
 | input | neon | portable | scalar |
 |---|---:|---:|---:|
-| lone-every-256 | **55.78** | 30.60 | 13.62 |
-| valid-emoji | **59.72** | 33.93 | 4.12 |
+| lone-every-256 | **63.25** | 56.63 | 16.76 |
+| valid-emoji | **79.25** | 68.93 | 12.35 |
 
 <!-- RESULTS:END -->
 
