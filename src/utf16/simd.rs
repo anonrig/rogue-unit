@@ -5,157 +5,102 @@
 //! - a high (leading) surrogate `0xD800..=0xDBFF` not followed by a low surrogate, or
 //! - a low (trailing) surrogate `0xDC00..=0xDFFF` not preceded by a high surrogate.
 //!
-//! Every adjacent pair `(s[j - 1], s[j])` is *mismatched* iff `is_high(s[j - 1]) != is_low(s[j])`.
-//! By carrying each vector's `is_high` mask across vector boundaries (`prev1`) instead of issuing
-//! overlapping memory loads, every code unit is loaded from memory **once**, aligned when the
-//! input is aligned:
+//! So `s` is well-formed iff every pair of neighbours *matches*: `is_high(s[j - 1]) ==
+//! is_low(s[j])`, where there is no high surrogate before `s` and no low one after it. A pair
+//! that does not match has one lone surrogate: `s[j - 1]` if that is a high one, or else
+//! `s[j]`.
 //!
-//! - `find_lone` stops at the first mismatched pair `(pos - 1, pos)`: if `s[pos - 1]` is a high
-//!   surrogate then `pos - 1` is the first lone surrogate, otherwise `pos` is a lone low surrogate.
-//! - `fix` derives the exact per-lane lone mask directly from `is_high`, `is_low`, and `prev_high`:
-//!   `lone_low = is_low & !prev_high` and `lone_prev_high = prev_high & !is_low` (shifted left by
-//!   one lane via `next1`), still with zero extra memory loads.
+//! Input is processed in blocks of 4 vectors. Text without surrogates is only tested for
+//! that, 8 vectors at a time. Where there are surrogates, [`Utf16Vector::all_paired`] tests
+//! runs of blocks for pairs that do not match. Inputs shorter than a block, and what is left
+//! after the last whole block, are covered with vectors that overlap. The scalar code finds
+//! the exact place in a block that has a lone surrogate.
 //!
-//! Clean regions (no surrogates at all) run in a dedicated tight loop checking `8 * LANES` code
-//! units per horizontal reduction.
+//! Everything is generic over the byte order of the code units in memory (`LE`) and makes no
+//! assumption about alignment, so the same kernels serve `&[u16]` and UTF-16LE/BE bytes.
+//!
+//! These functions only get a backend's CPU features by being inlined into its entry points,
+//! so all of them are `#[inline(always)]`, and they do not use closures, which cannot be.
 
-use super::scalar;
+use core::ptr::null_mut;
+
+use super::scalar::{self, is_high, is_low, read, write};
+use crate::utf8::simd::NONE;
 
 /// U+FFFD REPLACEMENT CHARACTER.
 pub(crate) const REPLACEMENT: u16 = 0xFFFD;
 
-/// How many blocks to stay in the surrogate-present loop before re-testing for clean text.
-const PAIRED_RUN: usize = 32;
+/// Longest run of blocks to test for pairs before testing for text without surrogates again.
+const MAX_RUN: usize = 16;
+
+/// The first of those runs after text without surrogates. They double in length.
+const MIN_RUN: usize = 4;
+
+/// How many blocks to keep looking at one by one after a lone surrogate.
+const CAREFUL_RUN: usize = 8;
 
 /// How many blocks to stay in the branchless replacement loop after two consecutive blocks
-/// contained lone surrogates.
+/// contained many lone surrogates.
 const BROKEN_RUN: usize = 16;
 
 /// One bit of information per code unit: a comparison result.
 ///
-/// All methods are `unsafe`: implementations use CPU-specific instructions, so
-/// the caller must make sure the CPU supports them.
+/// # Safety (of every method)
+/// Implementations use CPU-specific instructions, so the caller must make sure the CPU
+/// supports them.
 pub(crate) trait Utf16Mask: Copy {
-    /// The mask with no lane set.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
-    unsafe fn none() -> Self;
-    /// A mask with only the last lane (`LANES - 1`) set iff `last_set`, and all others clear.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
-    unsafe fn from_last(last_set: bool) -> Self;
-    /// # Safety
-    /// The CPU must support the backend.
+    /// Every lane set, or none.
+    unsafe fn splat(set: bool) -> Self;
     unsafe fn or(self, other: Self) -> Self;
-    /// # Safety
-    /// The CPU must support the backend.
     unsafe fn xor(self, other: Self) -> Self;
     /// `self & !other`.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
     unsafe fn and_not(self, other: Self) -> Self;
-    /// Shift lanes right by 1, bringing in `prev`'s last lane at index 0:
     /// `[prev[LANES - 1], self[0], ..., self[LANES - 2]]`.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
     unsafe fn prev1(self, prev: Self) -> Self;
-    /// Shift lanes left by 1, bringing in `next`'s first lane at index `LANES - 1`:
     /// `[self[1], ..., self[LANES - 1], next[0]]`.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
     unsafe fn next1(self, next: Self) -> Self;
     /// `true` if any lane is set.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
     unsafe fn any(self) -> bool;
     /// `true` if lane 0 is set.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
     unsafe fn lane0_set(self) -> bool;
-    /// `true` if the last lane (`LANES - 1`) is set.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
-    unsafe fn last_lane_set(self) -> bool;
-    /// Index of the first set lane, for a mask which has at least one.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
-    unsafe fn first_set(self) -> usize;
-    /// Pack 4 masks (each of `LANES` lanes, up to 64 total) into a `u64` bitmask (bit
-    /// `k * LANES + j` is lane `j` of `m[k]`), if the backend can do so cheaply.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
+    /// Pack 4 masks into a bitmask (bit `k * LANES + j` is lane `j` of `m[k]`), if they fit
+    /// and the backend can do so cheaply.
     #[inline(always)]
     unsafe fn bitmask4(_m: [Self; 4]) -> Option<u64> {
         None
     }
 }
 
-/// `LANES` consecutive UTF-16 code units.
+/// `LANES` consecutive UTF-16 code units, which are little-endian in memory iff `LE`.
 ///
 /// The operations are the questions the algorithm asks, not raw arithmetic, so each
-/// backend can answer them its own way: NEON loads 16 code units with `ldp` and packs
-/// their high bytes with `uzp2`, classifying 16 units per 16-byte instruction while still
-/// storing with plain `stp`.
+/// backend can answer them its own way: NEON packs the high bytes of 16 code units into one
+/// vector with `uzp2`, AVX-512 compares into opmasks, AVX2 compares 16-bit lanes.
 ///
-/// All methods are `unsafe`: implementations use CPU-specific instructions, so
-/// the caller must make sure the CPU supports them.
-pub(crate) trait Utf16Vector: Copy {
+/// # Safety (of every method)
+/// Same as [`Utf16Mask`]. Pointers must be valid for the code units described, and need no
+/// alignment.
+pub(crate) trait Utf16Vector<const LE: bool>: Copy {
     /// The comparison results for a vector.
     type Mask: Utf16Mask;
+    /// What it takes to tell if there are any surrogates in one or more vectors.
+    type Probe: Copy;
     /// Number of code units.
     const LANES: usize;
 
-    /// # Safety
-    /// `ptr` must be valid for reading `LANES` `u16`s (no alignment needed), and the CPU
-    /// must support the backend.
     unsafe fn load(ptr: *const u16) -> Self;
-    /// # Safety
-    /// `ptr` must be valid for writing `LANES` `u16`s (no alignment needed), and the CPU
-    /// must support the backend.
     unsafe fn store(self, ptr: *mut u16);
-    /// `true` if any lane of `self` is a surrogate (`0xD800..=0xDFFF`).
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
-    unsafe fn any_surrogate(self) -> bool;
-    /// `true` if any lane of the 4 vectors is a surrogate (`0xD800..=0xDFFF`).
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
-    unsafe fn any_surrogate4(v: &[Self; 4]) -> bool;
-    /// `true` if any of the `8 * LANES` code units at `ptr` is a surrogate.
-    ///
-    /// # Safety
-    /// `ptr` must be valid for reading `8 * LANES` `u16`s, and the CPU must support the backend.
-    unsafe fn any_surrogate8(ptr: *const u16) -> bool;
-    /// Returns `(highs, lows)`: masks of high (`0xD800..=0xDBFF`) and low (`0xDC00..=0xDFFF`)
-    /// surrogate lanes.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
+    /// The [`Probe`](Self::Probe) for this vector.
+    unsafe fn probe(self) -> Self::Probe;
+    /// One for the vectors of both `a` and `b`.
+    unsafe fn combine(a: Self::Probe, b: Self::Probe) -> Self::Probe;
+    /// `true` if any lane of those vectors is a surrogate.
+    unsafe fn any_surrogate(probe: Self::Probe) -> bool;
+    /// Masks of the high (`0xD800..=0xDBFF`) and the low (`0xDC00..=0xDFFF`) surrogates.
     unsafe fn classify(self) -> (Self::Mask, Self::Mask);
     /// `self` with the lanes set in `mask` replaced by U+FFFD.
-    ///
-    /// # Safety
-    /// The CPU must support the backend.
     unsafe fn replace(self, mask: Self::Mask) -> Self;
-    /// Write U+FFFD to every lane set in `mask` at `ptr` (for in-place replacement;
-    /// backends with masked stores like AVX-512 can override this to avoid rewriting clean
-    /// lanes).
-    ///
-    /// # Safety
-    /// `ptr` must be valid for writing `LANES` `u16`s, already containing `self`, and the
-    /// CPU must support the backend.
+    /// Write U+FFFD to every lane set in `mask` at `ptr`, which already contains `self`.
     #[inline(always)]
     unsafe fn replace_in_place(self, mask: Self::Mask, ptr: *mut u16) {
         // SAFETY: forwarded from the caller.
@@ -165,470 +110,433 @@ pub(crate) trait Utf16Vector: Copy {
             }
         }
     }
+    /// `true` if every code unit of the `blocks` (at most [`MAX_RUN`]) blocks at `src` matches
+    /// the one before it. There must be a code unit before `src`. With `COPY`, also copies the
+    /// blocks to `dst`, which is not used otherwise.
+    #[inline(always)]
+    unsafe fn all_paired<const COPY: bool>(src: *const u16, dst: *mut u16, blocks: usize) -> bool {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            let mut prev = Self::Mask::splat(is_high(read::<LE>(src.sub(1))));
+            let mut mismatch = Self::Mask::splat(false);
+            for b in 0..blocks {
+                let v = load4::<LE, Self>(src.add(b * 4 * Self::LANES));
+                if COPY {
+                    store4(&v, dst.add(b * 4 * Self::LANES));
+                }
+                mismatch = mismatch.or(mismatches::<LE, Self>(&v, &mut prev));
+            }
+            !mismatch.any()
+        }
+    }
+    /// [`find_lone_from_inline`], compiled out of line with the backend's CPU features, so that
+    /// text without surrogates and short inputs do not pay for its register spills.
+    unsafe fn find_lone_from(ptr: *const u16, len: usize, at: usize) -> usize;
 }
 
-/// Load four consecutive vectors at `ptr`.
-///
-/// # Safety
-/// `ptr` must be valid for reading `4 * LANES` `u16`s, and the CPU must support the backend.
+// Where there is something to do for each vector of a block, the functions below spell that out:
+// LLVM does not unroll loops for all backends, and copies the vectors to the stack if it does not.
+
+/// Load the 4 vectors of the block at `ptr`.
 #[inline(always)]
-unsafe fn load4<V: Utf16Vector>(ptr: *const u16) -> [V; 4] {
+unsafe fn load4<const LE: bool, V: Utf16Vector<LE>>(ptr: *const u16) -> [V; 4] {
     let l = V::LANES;
     // SAFETY: forwarded from the caller.
     unsafe { [V::load(ptr), V::load(ptr.add(l)), V::load(ptr.add(2 * l)), V::load(ptr.add(3 * l))] }
 }
 
-/// Store four consecutive vectors to `ptr`.
-///
-/// # Safety
-/// `ptr` must be valid for writing `4 * LANES` `u16`s, and the CPU must support the backend.
+/// Store the block `v` at `ptr`.
 #[inline(always)]
-unsafe fn store4<V: Utf16Vector>(v: [V; 4], ptr: *mut u16) {
-    let l = V::LANES;
+unsafe fn store4<const LE: bool, V: Utf16Vector<LE>>(v: &[V; 4], ptr: *mut u16) {
     // SAFETY: forwarded from the caller.
     unsafe {
         v[0].store(ptr);
-        v[1].store(ptr.add(l));
-        v[2].store(ptr.add(2 * l));
-        v[3].store(ptr.add(3 * l));
+        v[1].store(ptr.add(V::LANES));
+        v[2].store(ptr.add(2 * V::LANES));
+        v[3].store(ptr.add(3 * V::LANES));
     }
 }
 
-/// Given the index `pos` of the first mismatched pair `(pos - 1, pos)`, return the index
-/// of the first lone surrogate (`pos - 1` if `s[pos - 1]` is a high surrogate, else `pos`).
+/// The probe for 4 vectors.
 #[inline(always)]
-fn resolve_mismatch(s: &[u16], pos: usize) -> usize {
-    if pos > 0 && scalar::is_high(s[pos - 1]) { pos - 1 } else { pos }
-}
-
-/// Check a 4-vector block `cur` at `i`, returning `Some(lone_index)` on mismatch or
-/// updating `carried_hi` on success.
-#[inline(always)]
-unsafe fn check_paired_block<V: Utf16Vector>(
-    s: &[u16],
-    i: usize,
-    cur: [V; 4],
-    carried_hi: &mut V::Mask,
-) -> Option<usize> {
-    let lanes = V::LANES;
-    // SAFETY: the caller guarantees the CPU supports the backend.
+unsafe fn probe4<const LE: bool, V: Utf16Vector<LE>>(v: &[V; 4]) -> V::Probe {
+    // SAFETY: forwarded from the caller.
     unsafe {
-        let (h0, l0) = cur[0].classify();
-        let (h1, l1) = cur[1].classify();
-        let (h2, l2) = cur[2].classify();
-        let (h3, l3) = cur[3].classify();
-        let m0 = h0.prev1(*carried_hi).xor(l0);
-        let m1 = h1.prev1(h0).xor(l1);
-        let m2 = h2.prev1(h1).xor(l2);
-        let m3 = h3.prev1(h2).xor(l3);
-        if m0.or(m1).or(m2.or(m3)).any() {
-            let (k, m) = if m0.any() {
-                (0, m0)
-            } else if m1.any() {
-                (1, m1)
-            } else if m2.any() {
-                (2, m2)
-            } else {
-                (3, m3)
-            };
-            return Some(resolve_mismatch(s, i + k * lanes + m.first_set()));
-        }
-        *carried_hi = h3;
-        None
+        let (a, b) =
+            (V::combine(v[0].probe(), v[1].probe()), V::combine(v[2].probe(), v[3].probe()));
+        V::combine(a, b)
     }
 }
 
-/// Check two consecutive 4-vector blocks (`8 * LANES` code units) at `i` with a single
-/// horizontal mismatch check, returning `Some(lone_index)` on mismatch or updating
-/// `carried_hi` on success.
+/// `true` if any code unit of the block at `ptr` is a surrogate.
 #[inline(always)]
-unsafe fn check_paired_double_block<V: Utf16Vector>(
-    s: &[u16],
-    i: usize,
-    b0: [V; 4],
-    b1: [V; 4],
-    carried_hi: &mut V::Mask,
-) -> Option<usize> {
-    let lanes = V::LANES;
-    // SAFETY: the caller guarantees the CPU supports the backend.
+unsafe fn any_in_block<const LE: bool, V: Utf16Vector<LE>>(ptr: *const u16) -> bool {
+    // SAFETY: forwarded from the caller.
+    unsafe { V::any_surrogate(probe4(&load4::<LE, V>(ptr))) }
+}
+
+/// `true` if any code unit of the two blocks at `ptr` is a surrogate.
+#[inline(always)]
+unsafe fn any_in_2_blocks<const LE: bool, V: Utf16Vector<LE>>(ptr: *const u16) -> bool {
+    // SAFETY: forwarded from the caller.
     unsafe {
-        let (h0, l0) = b0[0].classify();
-        let (h1, l1) = b0[1].classify();
-        let (h2, l2) = b0[2].classify();
-        let (h3, l3) = b0[3].classify();
-        let m0 = h0.prev1(*carried_hi).xor(l0);
-        let m1 = h1.prev1(h0).xor(l1);
-        let m2 = h2.prev1(h1).xor(l2);
-        let m3 = h3.prev1(h2).xor(l3);
-        let (h4, l4) = b1[0].classify();
-        let (h5, l5) = b1[1].classify();
-        let (h6, l6) = b1[2].classify();
-        let (h7, l7) = b1[3].classify();
-        let m4 = h4.prev1(h3).xor(l4);
-        let m5 = h5.prev1(h4).xor(l5);
-        let m6 = h6.prev1(h5).xor(l6);
-        let m7 = h7.prev1(h6).xor(l7);
-        let any0 = m0.or(m1).or(m2.or(m3));
-        let any1 = m4.or(m5).or(m6.or(m7));
-        if any0.or(any1).any() {
-            let (k, m) = if any0.any() {
-                if m0.any() {
-                    (0, m0)
-                } else if m1.any() {
-                    (1, m1)
-                } else if m2.any() {
-                    (2, m2)
-                } else {
-                    (3, m3)
-                }
-            } else if m4.any() {
-                (4, m4)
-            } else if m5.any() {
-                (5, m5)
-            } else if m6.any() {
-                (6, m6)
-            } else {
-                (7, m7)
-            };
-            return Some(resolve_mismatch(s, i + k * lanes + m.first_set()));
-        }
-        *carried_hi = h7;
-        None
+        let a = probe4(&load4::<LE, V>(ptr));
+        let b = probe4(&load4::<LE, V>(ptr.add(4 * V::LANES)));
+        V::any_surrogate(V::combine(a, b))
     }
 }
 
-/// Index of the first lone surrogate in `s`, or `None` if `s` is well-formed UTF-16.
+/// `true` if there is a high surrogate just before index `at`.
+#[inline(always)]
+unsafe fn high_before<const LE: bool>(ptr: *const u16, at: usize) -> bool {
+    // SAFETY: the caller guarantees that `ptr` is valid for reading `at` code units.
+    at > 0 && is_high(unsafe { read::<LE>(ptr.add(at - 1)) })
+}
+
+/// The lanes of the block `v` that follow a high surrogate, and those that are a low one. `prev`
+/// has the high surrogates of the vector before `v`, and is updated to those of its last vector.
+#[inline(always)]
+unsafe fn classify_block<const LE: bool, V: Utf16Vector<LE>>(
+    v: &[V; 4],
+    prev: &mut V::Mask,
+) -> ([V::Mask; 4], [V::Mask; 4]) {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        let (h0, l0) = v[0].classify();
+        let (h1, l1) = v[1].classify();
+        let (h2, l2) = v[2].classify();
+        let (h3, l3) = v[3].classify();
+        let after_high = [h0.prev1(*prev), h1.prev1(h0), h2.prev1(h1), h3.prev1(h2)];
+        *prev = h3;
+        (after_high, [l0, l1, l2, l3])
+    }
+}
+
+/// The lanes of the block `v`, all in one mask, that do not match the code unit before them. See
+/// [`classify_block`] for `prev`.
+#[inline(always)]
+unsafe fn mismatches<const LE: bool, V: Utf16Vector<LE>>(
+    v: &[V; 4],
+    prev: &mut V::Mask,
+) -> V::Mask {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        let (h, l) = classify_block::<LE, V>(v, prev);
+        h[0].xor(l[0]).or(h[1].xor(l[1])).or(h[2].xor(l[2]).or(h[3].xor(l[3])))
+    }
+}
+
+/// `true` if `LANES <= len < 4 * LANES` code units are well-formed.
+#[inline(always)]
+unsafe fn is_well_formed_short<const LE: bool, V: Utf16Vector<LE>>(
+    ptr: *const u16,
+    len: usize,
+) -> bool {
+    let lanes = V::LANES;
+    // SAFETY: forwarded from the caller; every vector is within `len`.
+    unsafe {
+        let none = V::Mask::splat(false);
+        // The vectors at the end overlap the ones at the start, which check the pair that ends
+        // in the first lane of the former. That lane is ignored, because the code unit
+        // before it is in none of the vectors at the end.
+        let lane0 = none.prev1(V::Mask::splat(true));
+        let mismatch = if len == lanes {
+            let v = V::load(ptr);
+            if !V::any_surrogate(v.probe()) {
+                return true;
+            }
+            let (high, low) = v.classify();
+            high.prev1(none).xor(low)
+        } else if len < 2 * lanes {
+            let (first, last) = (V::load(ptr), V::load(ptr.add(len - lanes)));
+            if !V::any_surrogate(V::combine(first.probe(), last.probe())) {
+                return true;
+            }
+            let ((h0, l0), (h1, l1)) = (first.classify(), last.classify());
+            h0.prev1(none).xor(l0).or(h1.prev1(none).xor(l1).and_not(lane0))
+        } else {
+            let first = [V::load(ptr), V::load(ptr.add(lanes))];
+            let last = [V::load(ptr.add(len - 2 * lanes)), V::load(ptr.add(len - lanes))];
+            if !V::any_surrogate(probe4(&[first[0], first[1], last[0], last[1]])) {
+                return true;
+            }
+            let ((h0, l0), (h1, l1)) = (first[0].classify(), first[1].classify());
+            let ((h2, l2), (h3, l3)) = (last[0].classify(), last[1].classify());
+            let first = h0.prev1(none).xor(l0).or(h1.prev1(h0).xor(l1));
+            first.or(h2.prev1(none).xor(l2).and_not(lane0)).or(h3.prev1(h2).xor(l3))
+        };
+        !mismatch.any() & !is_high(read::<LE>(ptr.add(len - 1)))
+    }
+}
+
+/// Returns [`NONE`] if the `len` code units at `ptr` are well-formed and that is cheap to find out.
+/// Otherwise returns an index for [`Utf16Vector::find_lone_from`] to start at.
 ///
 /// # Safety
-/// The CPU must support the backend `V`.
+/// `ptr` must be valid for reading `len` code units, `len` must be at least `V::LANES`, and the
+/// CPU must support the backend `V`.
 #[inline(always)]
-pub(crate) unsafe fn find_lone<V: Utf16Vector>(s: &[u16]) -> Option<usize> {
-    let lanes = V::LANES;
-    let block = 4 * lanes;
-    let len = s.len();
-    let ptr = s.as_ptr();
-    if len < lanes {
-        return scalar::find_lone(s);
-    }
-
-    // SAFETY: the caller guarantees the CPU supports the backend. Every load is bounded by
-    // `i + width <= len`.
+pub(crate) unsafe fn skip_clean<const LE: bool, V: Utf16Vector<LE>>(
+    ptr: *const u16,
+    len: usize,
+) -> usize {
+    let block = 4 * V::LANES;
+    // SAFETY: forwarded from the caller; every block is within `len`.
     unsafe {
-        // Short-input fast path (`LANES <= len < 4 * LANES`): when `len == LANES`, classify
-        // only if `any_surrogate` fires; when `len <= 2 * LANES`, load both vectors once and
-        // return immediately on clean text (the overwhelming majority of short strings).
         if len < block {
-            let v0 = V::load(ptr);
-            if len == lanes {
-                if !v0.any_surrogate() {
-                    return None;
-                }
-                let (hi, lo) = v0.classify();
-                let mismatch = hi.prev1(V::Mask::none()).xor(lo);
-                if mismatch.any() {
-                    return Some(resolve_mismatch(s, mismatch.first_set()));
-                }
-                return if hi.last_lane_set() { Some(lanes - 1) } else { None };
-            } else if len <= 2 * lanes {
-                let v1 = V::load(ptr.add(len - lanes));
-                if !v0.any_surrogate() && !v1.any_surrogate() {
-                    return None;
-                }
-            }
+            return if is_well_formed_short::<LE, V>(ptr, len) { NONE } else { 0 };
         }
-
-        let mut carried_hi = V::Mask::none();
-        let mut i = 0;
-
-        // Fast path for clean text (no surrogates): check 8 vectors per reduction before
-        // entering the general loop.
-        while i + 2 * block <= len && !V::any_surrogate8(ptr.add(i)) {
-            i += 2 * block;
+        // Counting the end of each step, not its start, makes the loop shorter.
+        let mut end = 2 * block;
+        while end <= len && !any_in_2_blocks::<LE, V>(ptr.add(end - 2 * block)) {
+            end += 2 * block;
         }
-
-        while i + block <= len {
-            let cur = load4::<V>(ptr.add(i));
-            if !V::any_surrogate4(&cur) {
-                if carried_hi.last_lane_set() {
-                    return Some(i - 1);
-                }
-                carried_hi = V::Mask::none();
-                i += block;
-                while i + 2 * block <= len && !V::any_surrogate8(ptr.add(i)) {
-                    i += 2 * block;
-                }
-                continue;
-            }
-
-            // Surrogates present: stay in the tight paired loop for `PAIRED_RUN` blocks
-            // (batching 2 blocks per horizontal mismatch check) before re-testing clean.
-            if let Some(lone) = check_paired_block(s, i, cur, &mut carried_hi) {
-                return Some(lone);
-            }
-            i += block;
-            let run_end = i + (PAIRED_RUN - 1) * block;
-            while i + 2 * block <= len && i + block < run_end {
-                let b0 = load4::<V>(ptr.add(i));
-                let b1 = load4::<V>(ptr.add(i + block));
-                if let Some(lone) = check_paired_double_block(s, i, b0, b1, &mut carried_hi) {
-                    return Some(lone);
-                }
-                i += 2 * block;
-            }
-            while i < run_end && i + block <= len {
-                let next = load4::<V>(ptr.add(i));
-                if let Some(lone) = check_paired_block(s, i, next, &mut carried_hi) {
-                    return Some(lone);
-                }
-                i += block;
-            }
+        let mut at = end - 2 * block;
+        if at + block <= len && !any_in_block::<LE, V>(ptr.add(at)) {
+            at += block;
         }
-
-        // Remaining full vectors (0..3 vectors).
-        while i + lanes <= len {
-            let vec = V::load(ptr.add(i));
-            let (hi, lo) = vec.classify();
-            let mismatch = hi.prev1(carried_hi).xor(lo);
-            if mismatch.any() {
-                return Some(resolve_mismatch(s, i + mismatch.first_set()));
-            }
-            carried_hi = hi;
-            i += lanes;
+        if at == len || (at + block > len && !any_in_block::<LE, V>(ptr.add(len - block))) {
+            return NONE;
         }
-
-        // Check if the last SIMD lane was a high surrogate, then finish the scalar tail.
-        if carried_hi.last_lane_set() {
-            if i == len || !scalar::is_low(s[i]) {
-                return Some(i - 1);
-            }
-            i += 1;
-        }
-        scalar::find_lone(&s[i..]).map(|off| i + off)
+        at
     }
 }
 
-/// Buffer parameters shared across [`fix`] helpers.
+/// The first lone surrogate, given that it is in the block at `at`, or just before that.
+#[cold]
+#[inline(never)]
+unsafe fn find_lone_near<const LE: bool>(ptr: *const u16, len: usize, at: usize) -> usize {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        let at = at - usize::from(high_before::<LE>(ptr, at));
+        scalar::find_lone::<LE>(ptr.add(at), len - at).map_or(NONE, |lone| at + lone)
+    }
+}
+
+/// Index of the first lone surrogate in the `len` code units at `ptr`, or [`NONE`] if they are
+/// well-formed UTF-16. There must not be any surrogates before `at`.
+///
+/// # Safety
+/// `ptr` must be valid for reading `len` code units, and the CPU must support the backend `V`.
+#[inline(always)]
+pub(crate) unsafe fn find_lone_from_inline<const LE: bool, V: Utf16Vector<LE>>(
+    ptr: *const u16,
+    len: usize,
+    mut at: usize,
+) -> usize {
+    let block = 4 * V::LANES;
+    // SAFETY: forwarded from the caller; every block is within `len`.
+    unsafe {
+        if len < block {
+            return find_lone_near::<LE>(ptr, len, 0);
+        }
+        if at == 0 {
+            // `all_paired` needs a code unit before the ones it checks.
+            let v = load4::<LE, V>(ptr);
+            if mismatches::<LE, V>(&v, &mut V::Mask::splat(false)).any() {
+                return find_lone_near::<LE>(ptr, len, 0);
+            }
+            at = block;
+        }
+        let mut blocks = MIN_RUN;
+        while at + block <= len {
+            let run = blocks.min((len - at) / block);
+            if !V::all_paired::<false>(ptr.add(at), null_mut(), run) {
+                while V::all_paired::<false>(ptr.add(at), null_mut(), 1) {
+                    at += block;
+                }
+                return find_lone_near::<LE>(ptr, len, at);
+            }
+            at += run * block;
+            blocks = (blocks * 2).min(MAX_RUN);
+            if at + block <= len && !any_in_block::<LE, V>(ptr.add(at)) {
+                // A high surrogate is lone if what follows it has no surrogates.
+                if high_before::<LE>(ptr, at) {
+                    return at - 1;
+                }
+                at += block;
+                while at + 2 * block <= len && !any_in_2_blocks::<LE, V>(ptr.add(at)) {
+                    at += 2 * block;
+                    // That is so much text without surrogates that the next ones may well be on
+                    // their own again.
+                    blocks = MIN_RUN;
+                }
+            }
+        }
+
+        if at < len {
+            let last = len - block;
+            let v = load4::<LE, V>(ptr.add(last));
+            let mut prev = V::Mask::splat(high_before::<LE>(ptr, last));
+            if mismatches::<LE, V>(&v, &mut prev).any() {
+                return find_lone_near::<LE>(ptr, len, last);
+            }
+        }
+        if high_before::<LE>(ptr, len) { len - 1 } else { NONE }
+    }
+}
+
+/// The arguments of [`fix`].
 #[derive(Clone, Copy)]
-struct FixBuf {
+struct Buffers {
     src: *const u16,
     dst: *mut u16,
     len: usize,
     start: usize,
 }
 
-/// Patch lone surrogates in `buf.dst[i..i + 4 * LANES]` (and `buf.dst[i - 1]` if
-/// `i > buf.start`) given the 64-bit mismatch bitmask `bits` for pairs `(i + r - 1, i + r)`.
+/// Write the vector at index `at`, given only what is around it: for short inputs, and for what
+/// is left after the last whole block, where vectors overlap.
 ///
-/// # Safety
-/// `buf.src` and `buf.dst` must be valid through `i + 4 * LANES`, and `buf.dst` must already
-/// contain `buf.src[i..i + 4 * LANES]`.
+/// It does not matter if some of it has been written before, even in place: replacing a lone
+/// surrogate does not change which of its neighbours are lone.
 #[inline(always)]
-unsafe fn patch_bitmask(buf: FixBuf, i: usize, mut bits: u64) {
-    // SAFETY: forwarded from the caller; every `pos` is in `i..i + 64`.
-    unsafe {
-        while bits != 0 {
-            let r = bits.trailing_zeros() as usize;
-            let pos = i + r;
-            let is_hi = pos > 0 && scalar::is_high(*buf.src.add(pos - 1));
-            let target = pos - usize::from(is_hi);
-            if target >= buf.start {
-                *buf.dst.add(target) = REPLACEMENT;
-            }
-            bits &= bits - 1;
-        }
-    }
-}
-
-/// Branchlessly replace lone surrogates in `cur` and store to `buf.dst[i..]`.
-/// When `CHECK_LONE` is `true`, returns whether any lone surrogate was present.
-///
-/// # Safety
-/// Same as [`fix_paired_block`].
-#[inline(always)]
-unsafe fn fix_broken_block<V: Utf16Vector, const CHECK_LONE: bool>(
-    buf: FixBuf,
-    cur: [V; 4],
-    i: usize,
-    carried_hi: &mut V::Mask,
-) -> bool {
-    let lanes = V::LANES;
-    // SAFETY: forwarded from the caller.
-    unsafe {
-        let (h0, l0) = cur[0].classify();
-        let (h1, l1) = cur[1].classify();
-        let (h2, l2) = cur[2].classify();
-        let (h3, l3) = cur[3].classify();
-        let ph0 = h0.prev1(*carried_hi);
-        let ph1 = h1.prev1(h0);
-        let ph2 = h2.prev1(h1);
-        let ph3 = h3.prev1(h2);
-        *carried_hi = h3;
-
-        let lph0 = ph0.and_not(l0);
-        let lph1 = ph1.and_not(l1);
-        let lph2 = ph2.and_not(l2);
-        let lph3 = ph3.and_not(l3);
-        let boundary = i > buf.start && lph0.lane0_set();
-        if boundary {
-            *buf.dst.add(i - 1) = REPLACEMENT;
-        }
-        let lone0 = l0.and_not(ph0).or(lph0.next1(lph1));
-        let lone1 = l1.and_not(ph1).or(lph1.next1(lph2));
-        let lone2 = l2.and_not(ph2).or(lph2.next1(lph3));
-        let lone3 = l3.and_not(ph3).or(lph3.next1(V::Mask::none()));
-
-        cur[0].replace(lone0).store(buf.dst.add(i));
-        cur[1].replace(lone1).store(buf.dst.add(i + lanes));
-        cur[2].replace(lone2).store(buf.dst.add(i + 2 * lanes));
-        cur[3].replace(lone3).store(buf.dst.add(i + 3 * lanes));
-        if CHECK_LONE { boundary || lone0.or(lone1).or(lone2.or(lone3)).any() } else { true }
-    }
-}
-
-/// Process one 4-vector block in `Paired` mode, returning `true` if the block was dense
-/// enough with lone surrogates to warrant the branchless `Broken` loop.
-#[inline(always)]
-unsafe fn fix_paired_block<V: Utf16Vector, const IN_PLACE: bool>(
-    buf: FixBuf,
-    cur: [V; 4],
-    i: usize,
-    carried_hi: &mut V::Mask,
-) -> bool {
-    let lanes = V::LANES;
-    // SAFETY: the caller guarantees `buf.src` and `buf.dst` are valid through `i + 4 * lanes`
-    // and that the CPU supports the backend.
-    unsafe {
-        if !IN_PLACE {
-            store4(cur, buf.dst.add(i));
-        }
-        let (h0, l0) = cur[0].classify();
-        let (h1, l1) = cur[1].classify();
-        let (h2, l2) = cur[2].classify();
-        let (h3, l3) = cur[3].classify();
-        let ph0 = h0.prev1(*carried_hi);
-        let ph1 = h1.prev1(h0);
-        let ph2 = h2.prev1(h1);
-        let ph3 = h3.prev1(h2);
-        *carried_hi = h3;
-
-        let m0 = ph0.xor(l0);
-        let m1 = ph1.xor(l1);
-        let m2 = ph2.xor(l2);
-        let m3 = ph3.xor(l3);
-        if !m0.or(m1).or(m2.or(m3)).any() {
-            return false;
-        }
-
-        if let Some(bits) = V::Mask::bitmask4([m0, m1, m2, m3]) {
-            patch_bitmask(buf, i, bits);
-            // Bitmask patching is faster than full SIMD blend up to ~8 lone surrogates per
-            // 64-unit block; only escalate to the branchless SIMD loop for denser errors.
-            return bits.count_ones() > 8;
-        }
-
-        let lph0 = ph0.and_not(l0);
-        let lph1 = ph1.and_not(l1);
-        let lph2 = ph2.and_not(l2);
-        let lph3 = ph3.and_not(l3);
-        if i > buf.start && lph0.lane0_set() {
-            *buf.dst.add(i - 1) = REPLACEMENT;
-        }
-        let lone0 = l0.and_not(ph0).or(lph0.next1(lph1));
-        let lone1 = l1.and_not(ph1).or(lph1.next1(lph2));
-        let lone2 = l2.and_not(ph2).or(lph2.next1(lph3));
-        let lone3 = l3.and_not(ph3).or(lph3.next1(V::Mask::none()));
-
-        // Both `IN_PLACE` and `!IN_PLACE` already have `cur[0..4]` in `buf.dst[i..]`, so
-        // only vectors (or lanes, on AVX-512 masked stores) with lone surrogates are written.
-        cur[0].replace_in_place(lone0, buf.dst.add(i));
-        cur[1].replace_in_place(lone1, buf.dst.add(i + lanes));
-        cur[2].replace_in_place(lone2, buf.dst.add(i + 2 * lanes));
-        cur[3].replace_in_place(lone3, buf.dst.add(i + 3 * lanes));
-        true
-    }
-}
-
-/// Run up to `PAIRED_RUN` blocks in `Paired` mode, escalating to a branchless `Broken`
-/// loop if two consecutive blocks are densely broken.
-#[inline(always)]
-unsafe fn run_surrogate_blocks<V: Utf16Vector, const IN_PLACE: bool>(
-    buf: FixBuf,
-    i: &mut usize,
-    first: [V; 4],
-    carried_hi: &mut V::Mask,
-    broken_streak: &mut u32,
+unsafe fn fix_vector<const LE: bool, V: Utf16Vector<LE>, const IN_PLACE: bool>(
+    buf: Buffers,
+    at: usize,
 ) {
-    let block = 4 * V::LANES;
+    let end = at + V::LANES;
+    // SAFETY: forwarded from the caller; the vector is within `buf.len`.
+    unsafe {
+        let v = V::load(buf.src.add(at));
+        let (high, low) = v.classify();
+        let low_after = end < buf.len && is_low(read::<LE>(buf.src.add(end)));
+        let after_high = high.prev1(V::Mask::splat(high_before::<LE>(buf.src, at)));
+        let before_low = low.next1(V::Mask::splat(low_after));
+        let lone = low.and_not(after_high).or(high.and_not(before_low));
+        if IN_PLACE {
+            v.replace_in_place(lone, buf.dst.add(at));
+        } else {
+            v.replace(lone).store(buf.dst.add(at));
+        }
+    }
+}
+
+/// Replace the lone surrogates of the pairs that end in the block at index `at`, given a bit
+/// for each one that does not match.
+#[inline(always)]
+unsafe fn patch<const LE: bool>(buf: Buffers, at: usize, mut mismatch: u64) {
+    while mismatch != 0 {
+        let end = at + mismatch.trailing_zeros() as usize;
+        // SAFETY: forwarded from the caller; the pair is within the block at `at`.
+        unsafe {
+            let lone = end - usize::from(high_before::<LE>(buf.src, end));
+            if lone >= buf.start {
+                write::<LE>(buf.dst.add(lone), REPLACEMENT);
+            }
+        }
+        mismatch &= mismatch - 1;
+    }
+}
+
+/// The lone surrogates of the block `v` at index `at`, except a high surrogate in the last lane,
+/// which depends on the next block. Replaces the one in the last lane of the block before it.
+///
+/// `after_high[k]` has the lanes of `v[k]` that follow a high surrogate, and `low[k]` the low
+/// surrogates.
+#[inline(always)]
+unsafe fn lone_masks<const LE: bool, M: Utf16Mask>(
+    buf: Buffers,
+    at: usize,
+    after_high: [M; 4],
+    low: [M; 4],
+) -> [M; 4] {
     // SAFETY: forwarded from the caller.
     unsafe {
-        if *broken_streak >= 2 {
-            // Dedicated branchless loop for dense lone surrogates: no horizontal reduction
-            // until the last block of the run. Sound both out-of-place and in-place because
-            // replacing a lone surrogate with U+FFFD never changes neighbor classification.
-            let mut cur = first;
-            let mut left = BROKEN_RUN;
-            loop {
-                left -= 1;
-                let last = left == 0 || *i + 2 * block > buf.len;
-                let had_lone = if last {
-                    fix_broken_block::<V, true>(buf, cur, *i, carried_hi)
-                } else {
-                    fix_broken_block::<V, false>(buf, cur, *i, carried_hi)
-                };
-                *i += block;
-                if last {
-                    *broken_streak = if had_lone { 2 } else { 0 };
-                    return;
-                }
-                cur = load4::<V>(buf.src.add(*i));
-            }
+        // Lanes that follow a lone high surrogate.
+        let unpaired = [
+            after_high[0].and_not(low[0]),
+            after_high[1].and_not(low[1]),
+            after_high[2].and_not(low[2]),
+            after_high[3].and_not(low[3]),
+        ];
+        if at > buf.start && unpaired[0].lane0_set() {
+            write::<LE>(buf.dst.add(at - 1), REPLACEMENT);
         }
+        let none = M::splat(false);
+        [
+            low[0].and_not(after_high[0]).or(unpaired[0].next1(unpaired[1])),
+            low[1].and_not(after_high[1]).or(unpaired[1].next1(unpaired[2])),
+            low[2].and_not(after_high[2]).or(unpaired[2].next1(unpaired[3])),
+            low[3].and_not(after_high[3]).or(unpaired[3].next1(none)),
+        ]
+    }
+}
 
-        let mut dense = fix_paired_block::<V, IN_PLACE>(buf, first, *i, carried_hi);
-        *broken_streak = if dense { *broken_streak + 1 } else { 0 };
-        *i += block;
-        let run_end = *i + (PAIRED_RUN - 1) * block;
-        while *i < run_end && *i + block <= buf.len {
-            let cur = load4::<V>(buf.src.add(*i));
-            if *broken_streak >= 2 {
-                let mut block_vecs = cur;
-                let mut left = BROKEN_RUN;
-                loop {
-                    left -= 1;
-                    let last = left == 0 || *i + 2 * block > buf.len;
-                    let had_lone = if last {
-                        fix_broken_block::<V, true>(buf, block_vecs, *i, carried_hi)
-                    } else {
-                        fix_broken_block::<V, false>(buf, block_vecs, *i, carried_hi)
-                    };
-                    *i += block;
-                    if last {
-                        *broken_streak = if had_lone { 2 } else { 0 };
-                        return;
-                    }
-                    block_vecs = load4::<V>(buf.src.add(*i));
-                }
-            }
-            dense = fix_paired_block::<V, IN_PLACE>(buf, cur, *i, carried_hi);
-            *broken_streak = if dense { *broken_streak + 1 } else { 0 };
-            *i += block;
+/// Write the block `v` at index `at`, which has surrogates, or just the lone ones if not `ALL`.
+/// Returns how many of those there are; if that is more than 8, [`fix_broken_block`] would be
+/// faster.
+#[inline(always)]
+unsafe fn fix_paired_block<const LE: bool, V: Utf16Vector<LE>, const ALL: bool>(
+    buf: Buffers,
+    v: [V; 4],
+    at: usize,
+    prev: &mut V::Mask,
+) -> u32 {
+    // SAFETY: forwarded from the caller; the block is within `buf.len`.
+    unsafe {
+        if ALL {
+            store4(&v, buf.dst.add(at));
         }
+        let (after_high, low) = classify_block::<LE, V>(&v, prev);
+        let m = [
+            after_high[0].xor(low[0]),
+            after_high[1].xor(low[1]),
+            after_high[2].xor(low[2]),
+            after_high[3].xor(low[3]),
+        ];
+        if !m[0].or(m[1]).or(m[2].or(m[3])).any() {
+            return 0;
+        }
+        if let Some(mismatch) = V::Mask::bitmask4(m) {
+            patch::<LE>(buf, at, mismatch);
+            return mismatch.count_ones();
+        }
+        let lone = lone_masks::<LE, _>(buf, at, after_high, low);
+        let dst = buf.dst.add(at);
+        v[0].replace_in_place(lone[0], dst);
+        v[1].replace_in_place(lone[1], dst.add(V::LANES));
+        v[2].replace_in_place(lone[2], dst.add(2 * V::LANES));
+        v[3].replace_in_place(lone[3], dst.add(3 * V::LANES));
+        // Without a bitmask there is no cheap way to count them, or to replace just a few.
+        u32::MAX
+    }
+}
+
+/// Write the block `v` at index `at` without branches, however many lone surrogates it has.
+/// With `LOOK`, returns `true` if it has any.
+#[inline(always)]
+unsafe fn fix_broken_block<const LE: bool, V: Utf16Vector<LE>, const LOOK: bool>(
+    buf: Buffers,
+    v: [V; 4],
+    at: usize,
+    prev: &mut V::Mask,
+) -> bool {
+    // SAFETY: forwarded from the caller; the block is within `buf.len`.
+    unsafe {
+        let (after_high, low) = classify_block::<LE, V>(&v, prev);
+        let lone = lone_masks::<LE, _>(buf, at, after_high, low);
+        let dst = buf.dst.add(at);
+        v[0].replace(lone[0]).store(dst);
+        v[1].replace(lone[1]).store(dst.add(V::LANES));
+        v[2].replace(lone[2]).store(dst.add(2 * V::LANES));
+        v[3].replace(lone[3]).store(dst.add(3 * V::LANES));
+        !LOOK || lone[0].or(lone[1]).or(lone[2].or(lone[3])).any()
     }
 }
 
 /// Write `src[start..len]` to `dst[start..len]`, with lone surrogates replaced by U+FFFD.
 ///
-/// When `IN_PLACE` is `true`, `dst` must equal `src`, and clean/well-formed blocks are
-/// not written.
+/// With `IN_PLACE`, `dst` must equal `src`, and blocks without lone surrogates are not written.
 ///
 /// # Safety
-/// - `src` must be valid for reading `len` `u16`s.
-/// - `dst` must be valid for writing `len` `u16`s, and either be `src` (with `IN_PLACE`) or
+/// - `src` must be valid for reading `len` code units.
+/// - `dst` must be valid for writing `len` code units, and either be `src` (with `IN_PLACE`) or
 ///   not overlap it.
-/// - `start <= len`.
+/// - `start <= len - V::LANES`.
 /// - The CPU must support the backend `V`.
 #[inline(always)]
-pub(crate) unsafe fn fix<V: Utf16Vector, const IN_PLACE: bool>(
+pub(crate) unsafe fn fix<const LE: bool, V: Utf16Vector<LE>, const IN_PLACE: bool>(
     src: *const u16,
     dst: *mut u16,
     len: usize,
@@ -636,102 +544,171 @@ pub(crate) unsafe fn fix<V: Utf16Vector, const IN_PLACE: bool>(
 ) {
     let lanes = V::LANES;
     let block = 4 * lanes;
-    let buf = FixBuf { src, dst, len, start };
-    // SAFETY: the caller guarantees `src` and `dst` are valid for `len` code units and that
-    // the CPU supports the backend.
+    let buf = Buffers { src, dst, len, start };
+    // SAFETY: forwarded from the caller; every block and vector is within `start..len`.
     unsafe {
-        if len - start < lanes {
-            scalar::fix(src, dst, len, start);
+        if len - start < block {
+            let last = len - lanes;
+            if len - start >= 2 * lanes {
+                let at = [start, start + lanes, last - lanes, last];
+                return fix_4_vectors::<LE, V, IN_PLACE>(buf, at);
+            }
+            let (a, b) = (V::load(src.add(start)), V::load(src.add(last)));
+            if V::any_surrogate(V::combine(a.probe(), b.probe())) {
+                fix_vector::<LE, V, IN_PLACE>(buf, start);
+                fix_vector::<LE, V, IN_PLACE>(buf, last);
+            } else if !IN_PLACE {
+                a.store(dst.add(start));
+                b.store(dst.add(last));
+            }
             return;
         }
 
-        let mut carried_hi = V::Mask::from_last(start > 0 && scalar::is_high(*src.add(start - 1)));
-        let mut i = start;
-        let mut broken_streak = 0u32;
-
-        while i + block <= len {
-            let cur = load4::<V>(src.add(i));
-            if broken_streak < 2 && !V::any_surrogate4(&cur) {
-                if carried_hi.last_lane_set() {
-                    if i > start {
-                        *dst.add(i - 1) = REPLACEMENT;
-                    }
-                    carried_hi = V::Mask::none();
-                }
-                if !IN_PLACE {
-                    store4(cur, dst.add(i));
-                }
-                i += block;
-                broken_streak = 0;
-
-                // Tight clean loop: no surrogates, no carried high surrogate.
-                if IN_PLACE {
-                    while i + 2 * block <= len && !V::any_surrogate8(src.add(i)) {
-                        i += 2 * block;
-                    }
-                } else {
-                    while i + block <= len {
-                        let next = load4::<V>(src.add(i));
-                        if V::any_surrogate4(&next) {
-                            run_surrogate_blocks::<V, IN_PLACE>(
-                                buf,
-                                &mut i,
-                                next,
-                                &mut carried_hi,
-                                &mut broken_streak,
-                            );
-                            break;
-                        }
-                        store4(next, dst.add(i));
-                        i += block;
-                    }
-                }
-                continue;
-            }
-
-            run_surrogate_blocks::<V, IN_PLACE>(
-                buf,
-                &mut i,
-                cur,
-                &mut carried_hi,
-                &mut broken_streak,
-            );
-        }
-
-        // Remaining full vectors (0..3 vectors).
-        while i + lanes <= len {
-            let v = V::load(src.add(i));
-            let (h, l) = v.classify();
-            let ph = h.prev1(carried_hi);
-            let lph = ph.and_not(l);
-            if i > start && lph.lane0_set() {
-                *dst.add(i - 1) = REPLACEMENT;
-            }
-            let lone = l.and_not(ph).or(lph.next1(V::Mask::none()));
+        let mut at = start;
+        let mut blocks = MIN_RUN;
+        while at + block <= len {
+            let clean = at;
+            // No surrogates. See `skip_clean` for the way this counts.
             if IN_PLACE {
-                v.replace_in_place(lone, dst.add(i));
-            } else {
-                v.replace(lone).store(dst.add(i));
-            }
-            carried_hi = h;
-            i += lanes;
-        }
-
-        // Final scalar tail.
-        if carried_hi.last_lane_set() {
-            if i == len || !scalar::is_low(*src.add(i)) {
-                if i > start {
-                    *dst.add(i - 1) = REPLACEMENT;
+                let mut end = at + 2 * block;
+                while end <= len && !any_in_2_blocks::<LE, V>(src.add(end - 2 * block)) {
+                    end += 2 * block;
                 }
-            } else {
+                at = end - 2 * block;
+            }
+            let mut end = at + block;
+            while end <= len {
+                let v = load4::<LE, V>(src.add(end - block));
+                if V::any_surrogate(probe4(&v)) {
+                    break;
+                }
                 if !IN_PLACE {
-                    *dst.add(i) = *src.add(i);
+                    store4(&v, dst.add(end - block));
                 }
-                i += 1;
+                end += block;
+            }
+            at = end - block;
+            if end > len {
+                break;
+            }
+
+            // See `find_lone_from_inline`.
+            if at > clean + block {
+                blocks = MIN_RUN;
+            }
+            at = fix_surrogates::<LE, V, IN_PLACE>(buf, at, &mut blocks);
+            // The last of those may be a high surrogate, which nothing has been done about yet.
+            if high_before::<LE>(src, at) && (at == len || !is_low(read::<LE>(src.add(at)))) {
+                write::<LE>(dst.add(at - 1), REPLACEMENT);
             }
         }
-        if i < len {
-            scalar::fix(src, dst, len, i);
+        if at < len {
+            let last = len - block;
+            let at = [last, last + lanes, last + 2 * lanes, last + 3 * lanes];
+            fix_4_vectors::<LE, V, IN_PLACE>(buf, at);
         }
     }
+}
+
+/// Write the 4 vectors at the indices `at`, which must be in increasing order. See [`fix_vector`].
+#[inline(always)]
+unsafe fn fix_4_vectors<const LE: bool, V: Utf16Vector<LE>, const IN_PLACE: bool>(
+    buf: Buffers,
+    at: [usize; 4],
+) {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        let v = [
+            V::load(buf.src.add(at[0])),
+            V::load(buf.src.add(at[1])),
+            V::load(buf.src.add(at[2])),
+            V::load(buf.src.add(at[3])),
+        ];
+        if V::any_surrogate(probe4(&v)) {
+            fix_vector::<LE, V, IN_PLACE>(buf, at[0]);
+            fix_vector::<LE, V, IN_PLACE>(buf, at[1]);
+            fix_vector::<LE, V, IN_PLACE>(buf, at[2]);
+            fix_vector::<LE, V, IN_PLACE>(buf, at[3]);
+        } else if !IN_PLACE {
+            v[0].store(buf.dst.add(at[0]));
+            v[1].store(buf.dst.add(at[1]));
+            v[2].store(buf.dst.add(at[2]));
+            v[3].store(buf.dst.add(at[3]));
+        }
+    }
+}
+
+/// Write blocks from index `at`, where there are surrogates: `blocks` of them, or more if they have
+/// a lot of lone surrogates. Returns the index after those, and updates `blocks` for the next call.
+#[inline(always)]
+unsafe fn fix_surrogates<const LE: bool, V: Utf16Vector<LE>, const IN_PLACE: bool>(
+    buf: Buffers,
+    mut at: usize,
+    blocks: &mut usize,
+) -> usize {
+    let block = 4 * V::LANES;
+    let Buffers { src, dst, len, .. } = buf;
+    // SAFETY: forwarded from the caller; every block is within `len`.
+    unsafe {
+        // Nothing but pairs, most likely. (There must be a code unit before them.)
+        if at > 0 {
+            let run = (*blocks).min((len - at) / block);
+            let end = at + run * block;
+            let paired = if IN_PLACE {
+                V::all_paired::<false>(src.add(at), null_mut(), run)
+            } else {
+                V::all_paired::<true>(src.add(at), dst.add(at), run)
+            };
+            if paired {
+                *blocks = (*blocks * 2).min(MAX_RUN);
+                return end;
+            }
+            // Everything has been copied, so only the lone surrogates are left to write.
+            let mut prev = V::Mask::splat(high_before::<LE>(src, at));
+            let mut bad_blocks = 0;
+            while at < end {
+                let v = load4::<LE, V>(src.add(at));
+                let lone = fix_paired_block::<LE, V, false>(buf, v, at, &mut prev);
+                bad_blocks += usize::from(lone > 0);
+                at += block;
+            }
+            if 8 * bad_blocks <= run {
+                return end;
+            }
+            *blocks = MIN_RUN;
+        }
+
+        // Lone surrogates, until there are none for a while.
+        let mut prev = V::Mask::splat(high_before::<LE>(src, at));
+        let mut left = CAREFUL_RUN;
+        // Consecutive blocks with many of them.
+        let mut broken = 0;
+        while left > 0 && at + block <= len {
+            if broken < 2 {
+                let v = load4::<LE, V>(src.add(at));
+                let lone = if IN_PLACE {
+                    fix_paired_block::<LE, V, false>(buf, v, at, &mut prev)
+                } else {
+                    fix_paired_block::<LE, V, true>(buf, v, at, &mut prev)
+                };
+                at += block;
+                left = if lone > 0 { CAREFUL_RUN } else { left - 1 };
+                broken = if lone > 8 { broken + 1 } else { 0 };
+            } else {
+                // Only look for lone surrogates in the last block of a run.
+                let run = BROKEN_RUN.min((len - at) / block);
+                for _ in 1..run {
+                    let v = load4::<LE, V>(src.add(at));
+                    fix_broken_block::<LE, V, false>(buf, v, at, &mut prev);
+                    at += block;
+                }
+                let v = load4::<LE, V>(src.add(at));
+                if !fix_broken_block::<LE, V, true>(buf, v, at, &mut prev) {
+                    broken = 0;
+                }
+                at += block;
+            }
+        }
+    }
+    at
 }

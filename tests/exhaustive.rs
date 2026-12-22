@@ -102,6 +102,42 @@ fn utf8_random_differential() {
     }
 }
 
+/// Text that changes from one stretch to the next: which characters are in it, how much of it is
+/// ASCII, and how many errors there are (from none to nothing else). Backends adapt to all three.
+#[test]
+fn utf8_random_differential_stretches() {
+    let alphabets: [&[&str]; 6] = [
+        &["é", "ж", "ß", "ي"],
+        &["世", "界", "€", "ก"],
+        // U+D000..=U+D7FF and U+0800..=U+0FFF have leads with other rules.
+        &["퟿", "한", "ࠀ", "\u{FFFD}"],
+        &["😀", "🌍", "\u{10FFFF}", "\u{10000}"],
+        &["a", "é", "世", "😀"],
+        &["a"],
+    ];
+    let garbage = [0x80, 0x8F, 0x90, 0xBF, 0xC0, 0xC2, 0xE0, 0xE2, 0xED, 0xF0, 0xF1, 0xF4, 0xFF];
+    let mut rng = Rng::new(0x0057_E7C4);
+    for _ in 0..6_000 {
+        let mut bytes = vec![];
+        for _ in 0..=rng.below(4) {
+            let alphabet = rng.pick(&alphabets);
+            let (ascii, errors) =
+                (rng.pick(&[0, 8, 15, 16]), rng.pick(&[0, 0, 0, 1, 20, 300, 1000]));
+            let max = rng.pick(&[100, 100, 100, 1000]);
+            for _ in 0..rng.below(max) {
+                if rng.below(1000) < errors {
+                    bytes.push(rng.pick(&garbage));
+                } else if rng.below(16) < ascii {
+                    bytes.push(b'x');
+                } else {
+                    bytes.extend_from_slice(rng.pick(alphabet).as_bytes());
+                }
+            }
+        }
+        check_utf8(&bytes);
+    }
+}
+
 /// Random UTF-16 with surrogates in every arrangement, at random lengths.
 #[test]
 fn utf16_random_differential() {
@@ -118,6 +154,30 @@ fn utf16_random_differential() {
                 k if k < density => s.push(rng.pick(&surrogates)),
                 k if k < 2 * density => s.extend_from_slice(&[0xD83D, 0xDE00]),
                 _ => s.push(rng.pick(&units)),
+            }
+        }
+        check_utf16(&s);
+    }
+}
+
+/// Text that changes from one stretch to the next: how many pairs are in it, and how many lone
+/// surrogates (from none to nothing else). Backends adapt to both.
+#[test]
+fn utf16_random_differential_stretches() {
+    let mut rng = Rng::new(0x0057_E7C4);
+    for _ in 0..6_000 {
+        let mut s = vec![];
+        for _ in 0..=rng.below(4) {
+            let (pairs, lone) = (rng.pick(&[0, 1, 8, 16]), rng.pick(&[0, 0, 0, 1, 20, 300, 1000]));
+            let max = rng.pick(&[200, 200, 200, 2000]);
+            for _ in 0..rng.below(max) {
+                if rng.below(1000) < lone {
+                    s.push(rng.pick(&[0xD800, 0xDBFF, 0xDC00, 0xDFFF]));
+                } else if rng.below(16) < pairs {
+                    s.extend_from_slice(&[0xD83D, 0xDE00]);
+                } else {
+                    s.push(0x61);
+                }
             }
         }
         check_utf16(&s);

@@ -18,45 +18,24 @@
 use alloc::{borrow::Cow, vec::Vec};
 
 mod bytes;
+#[cfg_attr(
+    not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64")),
+    allow(dead_code, reason = "not every build has a backend that uses it")
+)]
 pub(crate) mod scalar;
+#[cfg_attr(
+    not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64")),
+    allow(dead_code, reason = "not every build has a backend that uses it")
+)]
+pub(crate) mod simd;
 mod stream;
 
 pub use stream::{BytesStreamValidator, StreamValidator};
-#[cfg_attr(
-    not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(
-            target_arch = "x86_64",
-            any(all(target_feature = "avx512f", target_feature = "avx512bw"), feature = "std")
-        ),
-        all(
-            any(target_arch = "x86", target_arch = "x86_64"),
-            any(
-                target_feature = "avx2",
-                target_feature = "sse4.1",
-                target_feature = "ssse3",
-                target_feature = "sse2",
-                feature = "std"
-            )
-        ),
-        all(
-            target_arch = "loongarch64",
-            feature = "loongarch-simd",
-            any(
-                target_feature = "lsx",
-                target_feature = "lasx",
-                all(target_os = "linux", feature = "std")
-            )
-        ),
-        all(
-            any(target_arch = "wasm32", all(target_arch = "wasm64", feature = "wasm64-simd")),
-            target_feature = "simd128"
-        ),
-        feature = "portable-simd"
-    )),
-    allow(dead_code, reason = "no SIMD backend in this build")
-)]
-pub(crate) mod simd;
+
+use crate::arch::{utf16_find_lone, utf16_fix};
+
+/// The byte order of `u16`s in memory, for the kernels, which are generic over it.
+pub(crate) const NATIVE_LE: bool = cfg!(target_endian = "little");
 
 /// `true` if `s` contains no lone surrogates. This is `String.prototype.isWellFormed`.
 ///
@@ -68,7 +47,7 @@ pub(crate) mod simd;
 #[must_use]
 #[inline]
 pub fn is_well_formed(s: &[u16]) -> bool {
-    crate::arch::utf16_find_lone(s).is_none()
+    first_lone_surrogate(s).is_none()
 }
 
 /// The index of the first lone surrogate in `s`, or `None` if `s` is well-formed.
@@ -77,9 +56,10 @@ pub fn is_well_formed(s: &[u16]) -> bool {
 /// assert_eq!(rogue_unit::utf16::first_lone_surrogate(&[0xD83D, 0xDE00, 0xDC00]), Some(2));
 /// ```
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn first_lone_surrogate(s: &[u16]) -> Option<usize> {
-    crate::arch::utf16_find_lone(s)
+    // SAFETY: `s` is valid for reading `s.len()` code units.
+    unsafe { utf16_find_lone::<NATIVE_LE>(s.as_ptr(), s.len()) }
 }
 
 /// `s` with each lone surrogate replaced by U+FFFD. This is `String.prototype.toWellFormed`.
@@ -100,7 +80,7 @@ pub fn first_lone_surrogate(s: &[u16]) -> Option<usize> {
 #[must_use]
 #[inline]
 pub fn to_well_formed(s: &[u16]) -> Cow<'_, [u16]> {
-    match crate::arch::utf16_find_lone(s) {
+    match first_lone_surrogate(s) {
         None => Cow::Borrowed(s),
         Some(first) => Cow::Owned(to_well_formed_owned(s, first)),
     }
@@ -118,7 +98,7 @@ fn to_well_formed_owned(s: &[u16], first: usize) -> Vec<u16> {
     // `len` are initialized before `set_len`.
     unsafe {
         core::ptr::copy_nonoverlapping(src, dst, first);
-        crate::arch::utf16_fix::<false>(src, dst, len, first);
+        utf16_fix::<NATIVE_LE, false>(src, dst, len, first);
         out.set_len(len);
     }
     out
@@ -135,14 +115,14 @@ fn to_well_formed_owned(s: &[u16], first: usize) -> Vec<u16> {
 /// ```
 #[inline]
 pub fn to_well_formed_in_place(s: &mut [u16]) -> bool {
-    let Some(first) = crate::arch::utf16_find_lone(s) else {
+    let Some(first) = first_lone_surrogate(s) else {
         return false;
     };
     let len = s.len();
     let ptr = s.as_mut_ptr();
     // SAFETY: `ptr` is valid for reading and writing `len` code units, `first < len`, and
     // in-place operation is what `IN_PLACE = true` is for.
-    unsafe { crate::arch::utf16_fix::<true>(ptr, ptr, len, first) };
+    unsafe { utf16_fix::<NATIVE_LE, true>(ptr, ptr, len, first) };
     true
 }
 
@@ -163,7 +143,7 @@ pub fn to_well_formed_into(src: &[u16], dst: &mut [u16]) {
     assert_eq!(src.len(), dst.len(), "`src` and `dst` must have the same length");
     // SAFETY: both slices are `src.len()` long, and `&mut` guarantees `dst` does not
     // overlap `src`.
-    unsafe { crate::arch::utf16_fix::<false>(src.as_ptr(), dst.as_mut_ptr(), src.len(), 0) };
+    unsafe { utf16_fix::<NATIVE_LE, false>(src.as_ptr(), dst.as_mut_ptr(), src.len(), 0) };
 }
 
 /// `true` if `bytes` is well-formed UTF-16LE (even length and no lone surrogates).

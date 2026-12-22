@@ -5,6 +5,10 @@
 //! Compute, Deno, Node.js, Bun) as well as browsers, on stable Rust. WebAssembly has no
 //! runtime SIMD feature detection, so this backend is selected at compile time when
 //! `simd128` is enabled.
+//!
+//! The instructions are chosen by what V8 turns them into on both x86-64 and AArch64. On the
+//! latter, `i8x16.bitmask` takes about 7 instructions and `v128.any_true` 2, so the former is
+//! only used where a bit for each lane is needed.
 
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32 as arch;
@@ -14,23 +18,24 @@ use core::arch::wasm64 as arch;
 #[cfg(not(target_feature = "relaxed-simd"))]
 use arch::v128_bitselect;
 use arch::{
-    i8x16_add, i8x16_bitmask, i8x16_eq, i8x16_lt, i8x16_ne, i8x16_shuffle, i8x16_splat, i8x16_sub,
-    i8x16_swizzle, u8x16_extract_lane, u8x16_ge, u8x16_lt, u8x16_max, u8x16_min,
-    u8x16_replace_lane, u8x16_shr, u8x16_splat, u8x16_sub_sat, u16x8_splat, v128, v128_and,
-    v128_andnot, v128_any_true, v128_load, v128_or, v128_store, v128_xor,
+    i8x16_add_sat, i8x16_bitmask, i8x16_eq, i8x16_ne, i8x16_shuffle, i8x16_splat, i8x16_sub,
+    i8x16_swizzle, i16x8_eq, i16x8_extend_high_i8x16, i16x8_extend_low_i8x16, i16x8_extract_lane,
+    u8x16_extract_lane, u8x16_max, u8x16_min, u8x16_shr, u8x16_splat, u8x16_sub_sat, u16x8_splat,
+    v128, v128_and, v128_andnot, v128_any_true, v128_load, v128_or, v128_store, v128_xor,
 };
 #[cfg(target_feature = "relaxed-simd")]
 use arch::{i8x16_relaxed_swizzle, i16x8_relaxed_laneselect};
 
+use core::hint::black_box;
+
 #[cfg(feature = "alloc")]
-use crate::utf8::simd::to_well_formed_streaming_into;
+use crate::utf8::lossy::Rewrite;
 use crate::{
-    utf8::simd::{
-        BlockKind, CJK_LEAD_TABLE, Utf8Vector, find_error_block, find_error_non_ascii,
-        load_short_padded, locate_error_simd, run_four_byte_inline, run_general_inline,
-        run_three_byte_inline, run_two_byte_inline,
+    utf8::simd::{KeiserLemire, Lookup, Utf8Vector, load_short},
+    utf16::{
+        scalar::{is_high, read},
+        simd::{REPLACEMENT, Utf16Mask, Utf16Vector},
     },
-    utf16::simd::{Utf16Mask, Utf16Vector, find_lone as find_lone_generic, fix as fix_generic},
 };
 
 // SAFETY (for every `unsafe` block in this file): this module is only compiled for
@@ -45,34 +50,19 @@ static TAIL_SHUFFLE: [u8; 32] = [
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 ];
 
-/// `v128` holding 16 bytes, for UTF-8.
+/// 16 bytes, for UTF-8.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub(crate) struct U8x16(v128);
 
-/// 16 UTF-16 code units loaded as two `v128` vectors (`lo` = units `0..8`, `hi` = `8..16`).
-///
-/// Classification extracts all 16 high bytes with a single `i8x16.shuffle` (`uzp2.16b` on
-/// AArch64 hosts), doubling UTF-16 SIMD throughput to 16 code units per 128-bit instruction.
-#[derive(Clone, Copy)]
-pub(crate) struct U16x16 {
-    lo: v128,
-    hi: v128,
-}
-
 impl Utf8Vector for U8x16 {
     const LANES: usize = 16;
+    type Tables = KeiserLemire<Self>;
 
     #[inline(always)]
     unsafe fn load(ptr: *const u8) -> Self {
         // SAFETY: see the top of the file.
-        Self(unsafe { v128_load(ptr.cast::<v128>()) })
-    }
-    #[cfg(feature = "alloc")]
-    #[inline(always)]
-    unsafe fn store(self, ptr: *mut u8) {
-        // SAFETY: see the top of the file.
-        unsafe { v128_store(ptr.cast::<v128>(), self.0) }
+        Self(unsafe { v128_load(ptr.cast()) })
     }
     #[inline(always)]
     unsafe fn load_tail(ptr: *const u8, offset: usize, len: usize) -> Self {
@@ -80,12 +70,10 @@ impl Utf8Vector for U8x16 {
         // SAFETY: see the top of the file; `0 < rem < 16`.
         unsafe {
             if len >= 16 {
-                let raw = v128_load(ptr.add(len - 16).cast::<v128>());
-                let idx = v128_load(TAIL_SHUFFLE.as_ptr().add(16 - rem).cast::<v128>());
-                Self(i8x16_swizzle(raw, idx))
+                let indices = Self::load(TAIL_SHUFFLE.as_ptr().add(16 - rem));
+                Self(i8x16_swizzle(Self::load(ptr.add(len - 16)).0, indices.0))
             } else {
-                let buf = load_short_padded::<16>(ptr.add(offset), rem);
-                Self(v128_load(buf.as_ptr().cast::<v128>()))
+                Self::load(load_short(ptr.add(offset), rem).as_ptr())
             }
         }
     }
@@ -94,25 +82,12 @@ impl Utf8Vector for U8x16 {
         Self(u8x16_splat(byte))
     }
     #[inline(always)]
-    unsafe fn table(table: &[u8; 16]) -> Self {
-        // SAFETY: see the top of the file; `table` is 16 bytes.
-        Self(unsafe { v128_load(table.as_ptr().cast::<v128>()) })
-    }
-    #[inline(always)]
     unsafe fn or(self, other: Self) -> Self {
         Self(v128_or(self.0, other.0))
     }
     #[inline(always)]
-    unsafe fn and(self, other: Self) -> Self {
-        Self(v128_and(self.0, other.0))
-    }
-    #[inline(always)]
     unsafe fn xor(self, other: Self) -> Self {
         Self(v128_xor(self.0, other.0))
-    }
-    #[inline(always)]
-    unsafe fn add(self, other: Self) -> Self {
-        Self(i8x16_add(self.0, other.0))
     }
     #[inline(always)]
     unsafe fn max(self, other: Self) -> Self {
@@ -123,13 +98,71 @@ impl Utf8Vector for U8x16 {
         Self(u8x16_min(self.0, other.0))
     }
     #[inline(always)]
-    unsafe fn shr4(self) -> Self {
-        Self(u8x16_shr(self.0, 4))
+    unsafe fn eq(self, other: Self) -> Self {
+        Self(i8x16_eq(self.0, other.0))
+    }
+    #[inline(always)]
+    unsafe fn saturating_sub(self, other: Self) -> Self {
+        Self(u8x16_sub_sat(self.0, other.0))
+    }
+    #[inline(always)]
+    unsafe fn saturating_add_signed(self, other: Self) -> Self {
+        Self(i8x16_add_sat(self.0, other.0))
+    }
+    #[inline(always)]
+    unsafe fn prev<const N: usize>(self, prev: Self) -> Self {
+        let (a, b) = (prev.0, self.0);
+        Self(match N {
+            1 => i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
+                a, b,
+            ),
+            2 => i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(
+                a, b,
+            ),
+            3 => i8x16_shuffle::<13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28>(
+                a, b,
+            ),
+            _ => unreachable!(),
+        })
+    }
+    #[inline(always)]
+    unsafe fn any(self) -> bool {
+        v128_any_true(self.0)
+    }
+    #[inline(always)]
+    unsafe fn any_sign(self) -> bool {
+        v128_any_true(v128_and(self.0, u8x16_splat(0x80)))
+    }
+    #[inline(always)]
+    unsafe fn first_nonzero(self) -> usize {
+        i8x16_bitmask(i8x16_ne(self.0, u8x16_splat(0))).trailing_zeros() as usize
+    }
+    #[inline(always)]
+    unsafe fn tables() -> KeiserLemire<Self> {
+        // SAFETY: see the top of the file.
+        unsafe { KeiserLemire::new() }
+    }
+    #[inline(always)]
+    unsafe fn check(t: &KeiserLemire<Self>, v: Self, p1: Self, p2: Self, p3: Self) -> Self {
+        // SAFETY: see the top of the file.
+        unsafe { t.check(v, p1, p2, p3) }
+    }
+
+    utf8_backend!(@out_of_line U8x16);
+}
+
+impl Lookup for U8x16 {
+    const HAS_GE: bool = false;
+
+    #[inline(always)]
+    unsafe fn table(table: &[u8; 16]) -> Self {
+        // SAFETY: see the top of the file; `table` is 16 bytes.
+        unsafe { Self::load(table.as_ptr()) }
     }
     #[inline(always)]
     unsafe fn lookup(self, table: Self) -> Self {
-        // Every caller passes indices `< 16`, so `i8x16.relaxed_swizzle` avoids x86 host
-        // bounds-clamping instructions while staying identical for in-range indices.
+        // The indices are `< 16`. For those `i8x16.relaxed_swizzle` is the same, and on x86 it
+        // needs no instruction to clamp them.
         #[cfg(target_feature = "relaxed-simd")]
         {
             Self(i8x16_relaxed_swizzle(table.0, self.0))
@@ -140,210 +173,99 @@ impl Utf8Vector for U8x16 {
         }
     }
     #[inline(always)]
-    unsafe fn prev<const N: usize>(self, prev: Self) -> Self {
-        Self(match N {
-            1 => i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
-                prev.0, self.0,
-            ),
-            2 => i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(
-                prev.0, self.0,
-            ),
-            3 => i8x16_shuffle::<13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28>(
-                prev.0, self.0,
-            ),
-            _ => unreachable!(),
-        })
+    unsafe fn high_nibble(self, _mask: Self) -> Self {
+        Self(u8x16_shr(self.0, 4))
     }
     #[inline(always)]
-    unsafe fn saturating_sub(self, other: Self) -> Self {
-        Self(u8x16_sub_sat(self.0, other.0))
-    }
-    #[inline(always)]
-    unsafe fn ge(self, other: Self) -> Self {
-        Self(u8x16_ge(self.0, other.0))
-    }
-    #[inline(always)]
-    unsafe fn eq(self, other: Self) -> Self {
-        Self(i8x16_eq(self.0, other.0))
-    }
-    #[inline(always)]
-    unsafe fn is_cont(self) -> Self {
-        // Signed `i8 < -64` is exact for unsigned `0x80..=0xBF`.
-        Self(i8x16_lt(self.0, i8x16_splat(-64)))
-    }
-    #[inline(always)]
-    unsafe fn is_cjk_lead(self) -> Self {
-        // `i8x16.swizzle` returns 0 for any index `>= 16`, so `self - 0xE0` naturally isolates
-        // `0xE0..=0xEF` and `CJK_LEAD_TABLE` masks out `0xE0` and `0xED`.
-        // SAFETY: see the top of the file.
-        let tbl = unsafe { Self::table(&CJK_LEAD_TABLE) };
-        Self(i8x16_swizzle(tbl.0, i8x16_sub(self.0, u8x16_splat(0xE0))))
-    }
-    #[inline(always)]
-    unsafe fn classify_block(v: [Self; 4]) -> BlockKind {
-        // SAFETY: see the top of the file.
-        unsafe {
-            let m = v[0].max(v[1]).max(v[2].max(v[3]));
-            if m.is_ascii() {
-                BlockKind::Ascii
-            } else if !m.any_ge(0xE0) {
-                BlockKind::TwoByte
-            } else if !m.any_ge(0xF0) {
-                BlockKind::ThreeByte
-            } else {
-                BlockKind::General
-            }
-        }
-    }
-    #[inline(always)]
-    unsafe fn is_ascii(self) -> bool {
-        i8x16_bitmask(self.0) == 0
-    }
-    #[inline(always)]
-    unsafe fn any(self) -> bool {
-        v128_any_true(self.0)
-    }
-    #[inline(always)]
-    unsafe fn any_ge(self, thresh: u8) -> bool {
-        v128_any_true(u8x16_ge(self.0, u8x16_splat(thresh)))
-    }
-    #[inline(always)]
-    unsafe fn any_lt(self, thresh: u8) -> bool {
-        v128_any_true(u8x16_lt(self.0, u8x16_splat(thresh)))
-    }
-    #[inline(always)]
-    unsafe fn first_nonzero(self) -> usize {
-        i8x16_bitmask(i8x16_ne(self.0, u8x16_splat(0))).trailing_zeros() as usize
-    }
-    #[inline(always)]
-    unsafe fn dispatch_non_ascii(ptr: *const u8, len: usize, offset: usize) -> Option<usize> {
-        // SAFETY: see the top of the file.
-        unsafe { wasm_find_error_non_ascii(ptr, len, offset) }
-    }
-    #[inline(always)]
-    unsafe fn dispatch_two_byte(
-        ptr: *const u8,
-        len: usize,
-        offset: &mut usize,
-        first: [Self; 4],
-        prev_input: &mut Self,
-        prev_clean: bool,
-    ) -> bool {
-        // SAFETY: see the top of the file.
-        unsafe { wasm_run_two_byte(ptr, len, offset, first, prev_input, prev_clean) }
-    }
-    #[inline(always)]
-    unsafe fn dispatch_three_byte(
-        ptr: *const u8,
-        len: usize,
-        offset: &mut usize,
-        first: [Self; 4],
-        prev_input: &mut Self,
-        prev_clean: bool,
-    ) -> bool {
-        // SAFETY: see the top of the file.
-        unsafe { wasm_run_three_byte(ptr, len, offset, first, prev_input, prev_clean) }
-    }
-    #[inline(always)]
-    unsafe fn dispatch_four_byte(
-        ptr: *const u8,
-        len: usize,
-        offset: &mut usize,
-        first: [Self; 4],
-        prev_input: &mut Self,
-        prev_clean: bool,
-    ) -> bool {
-        // SAFETY: see the top of the file.
-        unsafe { wasm_run_four_byte(ptr, len, offset, first, prev_input, prev_clean) }
-    }
-    #[inline(always)]
-    unsafe fn dispatch_general(
-        ptr: *const u8,
-        len: usize,
-        offset: &mut usize,
-        first: [Self; 4],
-        prev_input: &mut Self,
-        prev_clean: bool,
-        blocks: usize,
-    ) -> Option<usize> {
-        // SAFETY: see the top of the file.
-        unsafe { wasm_run_general(ptr, len, offset, first, prev_input, prev_clean, blocks) }
+    unsafe fn and(self, other: Self) -> Self {
+        Self(v128_and(self.0, other.0))
     }
 }
 
-#[inline(never)]
-unsafe fn wasm_find_error_non_ascii(ptr: *const u8, len: usize, offset: usize) -> Option<usize> {
-    // SAFETY: see the top of the file.
-    unsafe { find_error_non_ascii::<U8x16>(ptr, len, offset) }
+#[cfg(feature = "alloc")]
+impl Rewrite for U8x16 {
+    #[inline(always)]
+    unsafe fn store(self, ptr: *mut u8) {
+        // SAFETY: see the top of the file.
+        unsafe { v128_store(ptr.cast(), self.0) }
+    }
+    #[inline(always)]
+    unsafe fn sign_mask64(v: [Self; 4]) -> u64 {
+        bitmask64(v[0].0, v[1].0, v[2].0, v[3].0)
+    }
+    #[inline(always)]
+    unsafe fn can_follow(t: &KeiserLemire<Self>, v: Self, p1: Self) -> Self {
+        // SAFETY: see the top of the file.
+        Self(i8x16_eq(unsafe { t.pairs(v, p1) }.0, u8x16_splat(0)))
+    }
 }
 
-#[inline(never)]
-unsafe fn wasm_run_two_byte(
-    ptr: *const u8,
-    len: usize,
-    offset: &mut usize,
-    first: [U8x16; 4],
-    prev_input: &mut U8x16,
-    prev_clean: bool,
-) -> bool {
-    // SAFETY: see the top of the file.
-    unsafe { run_two_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
+/// The sign bits of 64 bytes.
+#[inline(always)]
+fn bitmask64(a: v128, b: v128, c: v128, d: v128) -> u64 {
+    let low = u64::from(i8x16_bitmask(a)) | (u64::from(i8x16_bitmask(b)) << 16);
+    let high = u64::from(i8x16_bitmask(c)) | (u64::from(i8x16_bitmask(d)) << 16);
+    low | (high << 32)
 }
 
-#[inline(never)]
-unsafe fn wasm_run_three_byte(
-    ptr: *const u8,
-    len: usize,
-    offset: &mut usize,
-    first: [U8x16; 4],
-    prev_input: &mut U8x16,
-    prev_clean: bool,
-) -> bool {
-    // SAFETY: see the top of the file.
-    unsafe { run_three_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
+/// Each lane of `v` replaced by the one of `with` where `mask` is set.
+#[inline(always)]
+fn select(mask: v128, with: v128, v: v128) -> v128 {
+    // Every lane of `mask` is all ones or all zeros, so the relaxed instruction is the same.
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        i16x8_relaxed_laneselect(with, v, mask)
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    {
+        v128_bitselect(with, v, mask)
+    }
 }
 
-#[inline(never)]
-unsafe fn wasm_run_four_byte(
-    ptr: *const u8,
-    len: usize,
-    offset: &mut usize,
-    first: [U8x16; 4],
-    prev_input: &mut U8x16,
-    prev_clean: bool,
-) -> bool {
-    // SAFETY: see the top of the file.
-    unsafe { run_four_byte_inline(ptr, len, offset, first, prev_input, prev_clean) }
+/// `byte` in every lane, in a local.
+///
+/// LLVM likes to repeat a `v128.const` in a loop instead, and engines do not move it out of
+/// there. V8 needs up to three instructions for one on x86-64.
+#[inline(always)]
+fn splat_local(byte: u8) -> v128 {
+    u8x16_splat(black_box(byte))
 }
 
-#[inline(never)]
-unsafe fn wasm_run_general(
-    ptr: *const u8,
-    len: usize,
-    offset: &mut usize,
-    first: [U8x16; 4],
-    prev_input: &mut U8x16,
-    prev_clean: bool,
-    blocks: usize,
-) -> Option<usize> {
-    // SAFETY: see the top of the file.
-    unsafe { run_general_inline(ptr, len, offset, first, prev_input, prev_clean, blocks) }
+/// `unit` in every lane, as it would be if loaded from memory.
+#[inline(always)]
+fn splat_unit<const LE: bool>(unit: u16) -> v128 {
+    u16x8_splat(if LE { unit } else { unit.swap_bytes() })
 }
 
-/// A 16-lane UTF-16 mask: one byte (`0x00` or `0xFF`) per code unit.
+/// 16 code units, as they are in memory.
+///
+/// Surrogates are told by their high bytes, which one `i8x16.shuffle` packs into one vector
+/// (`uzp2` on AArch64), so that one instruction compares 16 code units.
+#[derive(Clone, Copy)]
+pub(crate) struct U16x16(v128, v128);
+
+/// A mask with a byte (`0x00` or `0xFF`) for each of 16 code units.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub(crate) struct M16x16(pub(crate) v128);
+pub(crate) struct M16x16(v128);
+
+impl U16x16 {
+    /// The high byte of each code unit.
+    #[inline(always)]
+    fn high_bytes<const LE: bool>(self) -> v128 {
+        let (a, b) = (self.0, self.1);
+        if LE {
+            i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(a, b)
+        } else {
+            i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(a, b)
+        }
+    }
+}
 
 impl Utf16Mask for M16x16 {
     #[inline(always)]
-    unsafe fn none() -> Self {
-        Self(u8x16_splat(0))
-    }
-    #[inline(always)]
-    unsafe fn from_last(last_set: bool) -> Self {
-        let z = u8x16_splat(0);
-        Self(if last_set { u8x16_replace_lane::<15>(z, 0xFF) } else { z })
+    unsafe fn splat(set: bool) -> Self {
+        Self(i8x16_splat(-i8::from(set)))
     }
     #[inline(always)]
     unsafe fn or(self, other: Self) -> Self {
@@ -360,9 +282,8 @@ impl Utf16Mask for M16x16 {
     }
     #[inline(always)]
     unsafe fn prev1(self, prev: Self) -> Self {
-        Self(i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
-            prev.0, self.0,
-        ))
+        // SAFETY: see the top of the file.
+        Self(unsafe { U8x16(self.0).prev::<1>(U8x16(prev.0)) }.0)
     }
     #[inline(always)]
     unsafe fn next1(self, next: Self) -> Self {
@@ -377,158 +298,176 @@ impl Utf16Mask for M16x16 {
         u8x16_extract_lane::<0>(self.0) != 0
     }
     #[inline(always)]
-    unsafe fn last_lane_set(self) -> bool {
-        u8x16_extract_lane::<15>(self.0) != 0
-    }
-    #[inline(always)]
-    unsafe fn first_set(self) -> usize {
-        i8x16_bitmask(self.0).trailing_zeros() as usize
-    }
-    #[inline(always)]
     unsafe fn bitmask4(m: [Self; 4]) -> Option<u64> {
-        let b0 = u64::from(i8x16_bitmask(m[0].0));
-        let b1 = u64::from(i8x16_bitmask(m[1].0));
-        let b2 = u64::from(i8x16_bitmask(m[2].0));
-        let b3 = u64::from(i8x16_bitmask(m[3].0));
-        Some(b0 | (b1 << 16) | (b2 << 32) | (b3 << 48))
+        Some(bitmask64(m[0].0, m[1].0, m[2].0, m[3].0))
     }
 }
 
-impl U16x16 {
-    /// Extract the 16 high bytes of 16 little-endian UTF-16 code units into one `v128`.
-    #[inline(always)]
-    fn high_bytes(self) -> v128 {
-        i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(self.lo, self.hi)
-    }
-}
-
-impl Utf16Vector for U16x16 {
+impl<const LE: bool> Utf16Vector<LE> for U16x16 {
     type Mask = M16x16;
+    type Probe = v128;
     const LANES: usize = 16;
 
     #[inline(always)]
     unsafe fn load(ptr: *const u16) -> Self {
-        // SAFETY: see the top of the file; `ptr` is valid for 16 `u16`s (32 bytes).
-        unsafe {
-            Self { lo: v128_load(ptr.cast::<v128>()), hi: v128_load(ptr.add(8).cast::<v128>()) }
-        }
+        // SAFETY: see the top of the file; 16 code units are two vectors.
+        unsafe { Self(v128_load(ptr.cast()), v128_load(ptr.add(8).cast())) }
     }
     #[inline(always)]
     unsafe fn store(self, ptr: *mut u16) {
-        // SAFETY: see the top of the file; `ptr` is valid for 16 `u16`s (32 bytes).
+        // SAFETY: see the top of the file; 16 code units are two vectors.
         unsafe {
-            v128_store(ptr.cast::<v128>(), self.lo);
-            v128_store(ptr.add(8).cast::<v128>(), self.hi);
+            v128_store(ptr.cast(), self.0);
+            v128_store(ptr.add(8).cast(), self.1);
         }
     }
     #[inline(always)]
-    unsafe fn any_surrogate(self) -> bool {
-        let s = i8x16_sub(self.high_bytes(), u8x16_splat(0xD8));
-        v128_any_true(u8x16_lt(s, u8x16_splat(8)))
+    unsafe fn probe(self) -> v128 {
+        // The high byte of a surrogate is `0xD8..=0xDF`, which wraps to `0..=7`.
+        i8x16_sub(self.high_bytes::<LE>(), u8x16_splat(0xD8))
     }
     #[inline(always)]
-    unsafe fn any_surrogate4(vecs: &[Self; 4]) -> bool {
-        let d8 = u8x16_splat(0xD8);
-        let s0 = i8x16_sub(vecs[0].high_bytes(), d8);
-        let s1 = i8x16_sub(vecs[1].high_bytes(), d8);
-        let s2 = i8x16_sub(vecs[2].high_bytes(), d8);
-        let s3 = i8x16_sub(vecs[3].high_bytes(), d8);
-        let min = u8x16_min(u8x16_min(s0, s1), u8x16_min(s2, s3));
-        v128_any_true(u8x16_lt(min, u8x16_splat(8)))
+    unsafe fn combine(a: v128, b: v128) -> v128 {
+        u8x16_min(a, b)
     }
     #[inline(always)]
-    unsafe fn any_surrogate8(ptr: *const u16) -> bool {
-        // SAFETY: see the top of the file; `ptr` is valid for 128 `u16`s (256 bytes).
-        unsafe {
-            let d8 = u8x16_splat(0xD8);
-            let s0 = i8x16_sub(Self::load(ptr).high_bytes(), d8);
-            let s1 = i8x16_sub(Self::load(ptr.add(16)).high_bytes(), d8);
-            let s2 = i8x16_sub(Self::load(ptr.add(32)).high_bytes(), d8);
-            let s3 = i8x16_sub(Self::load(ptr.add(48)).high_bytes(), d8);
-            let s4 = i8x16_sub(Self::load(ptr.add(64)).high_bytes(), d8);
-            let s5 = i8x16_sub(Self::load(ptr.add(80)).high_bytes(), d8);
-            let s6 = i8x16_sub(Self::load(ptr.add(96)).high_bytes(), d8);
-            let s7 = i8x16_sub(Self::load(ptr.add(112)).high_bytes(), d8);
-            let m0 = u8x16_min(u8x16_min(s0, s1), u8x16_min(s2, s3));
-            let m1 = u8x16_min(u8x16_min(s4, s5), u8x16_min(s6, s7));
-            v128_any_true(u8x16_lt(u8x16_min(m0, m1), u8x16_splat(8)))
-        }
+    unsafe fn any_surrogate(probe: v128) -> bool {
+        v128_any_true(u8x16_sub_sat(u8x16_splat(8), probe))
     }
     #[inline(always)]
     unsafe fn classify(self) -> (M16x16, M16x16) {
-        let masked = v128_and(self.high_bytes(), u8x16_splat(0xFC));
+        let masked = v128_and(self.high_bytes::<LE>(), u8x16_splat(0xFC));
         (M16x16(i8x16_eq(masked, u8x16_splat(0xD8))), M16x16(i8x16_eq(masked, u8x16_splat(0xDC))))
     }
     #[inline(always)]
     unsafe fn replace(self, mask: M16x16) -> Self {
-        let repl = u16x8_splat(0xFFFD);
-        let lo_m = i8x16_shuffle::<0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7>(mask.0, mask.0);
-        let hi_m = i8x16_shuffle::<8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15>(
-            mask.0, mask.0,
-        );
-        #[cfg(target_feature = "relaxed-simd")]
-        {
-            Self {
-                lo: i16x8_relaxed_laneselect(repl, self.lo, lo_m),
-                hi: i16x8_relaxed_laneselect(repl, self.hi, hi_m),
+        // Sign extension duplicates each byte of the mask. It is a single instruction on AArch64,
+        // unlike the shuffle that does the same, which V8 needs to make a table for.
+        let (low, high) = (i16x8_extend_low_i8x16(mask.0), i16x8_extend_high_i8x16(mask.0));
+        let replacement = splat_unit::<LE>(REPLACEMENT);
+        Self(select(low, replacement, self.0), select(high, replacement, self.1))
+    }
+    #[inline(always)]
+    unsafe fn all_paired<const COPY: bool>(src: *const u16, dst: *mut u16, blocks: usize) -> bool {
+        // The provided method, but with the constants in locals.
+        // SAFETY: see the top of the file.
+        unsafe {
+            let (mask, high, low) = (splat_local(0xFC), splat_local(0xD8), splat_local(0xDC));
+            let classify = |at: usize| {
+                let v = <Self as Utf16Vector<LE>>::load(src.add(at));
+                if COPY {
+                    <Self as Utf16Vector<LE>>::store(v, dst.add(at));
+                }
+                let masked = v128_and(v.high_bytes::<LE>(), mask);
+                (M16x16(i8x16_eq(masked, high)), M16x16(i8x16_eq(masked, low)))
+            };
+            let mut prev = M16x16::splat(is_high(read::<LE>(src.sub(1))));
+            let mut mismatch = M16x16::splat(false);
+            for at in (0..blocks * 64).step_by(64) {
+                let ((h0, l0), (h1, l1)) = (classify(at), classify(at + 16));
+                let ((h2, l2), (h3, l3)) = (classify(at + 32), classify(at + 48));
+                let first = h0.prev1(prev).xor(l0).or(h1.prev1(h0).xor(l1));
+                let last = h2.prev1(h1).xor(l2).or(h3.prev1(h2).xor(l3));
+                mismatch = mismatch.or(first.or(last));
+                prev = h3;
             }
+            !mismatch.any()
         }
-        #[cfg(not(target_feature = "relaxed-simd"))]
-        {
-            Self {
-                lo: v128_bitselect(repl, self.lo, lo_m),
-                hi: v128_bitselect(repl, self.hi, hi_m),
-            }
-        }
+    }
+
+    utf16_backend!(@out_of_line U16x16);
+}
+
+/// 8 code units in 16-bit lanes, for inputs of 8 to 15.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct U16x8(v128);
+
+/// A mask: each 16-bit lane all ones or all zeros.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct M16x8(v128);
+
+impl Utf16Mask for M16x8 {
+    #[inline(always)]
+    unsafe fn splat(set: bool) -> Self {
+        Self(i8x16_splat(-i8::from(set)))
+    }
+    #[inline(always)]
+    unsafe fn or(self, other: Self) -> Self {
+        Self(v128_or(self.0, other.0))
+    }
+    #[inline(always)]
+    unsafe fn xor(self, other: Self) -> Self {
+        Self(v128_xor(self.0, other.0))
+    }
+    #[inline(always)]
+    unsafe fn and_not(self, other: Self) -> Self {
+        Self(v128_andnot(self.0, other.0))
+    }
+    #[inline(always)]
+    unsafe fn prev1(self, prev: Self) -> Self {
+        // SAFETY: see the top of the file.
+        Self(unsafe { U8x16(self.0).prev::<2>(U8x16(prev.0)) }.0)
+    }
+    #[inline(always)]
+    unsafe fn next1(self, next: Self) -> Self {
+        Self(i8x16_shuffle::<2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17>(
+            self.0, next.0,
+        ))
+    }
+    #[inline(always)]
+    unsafe fn any(self) -> bool {
+        v128_any_true(self.0)
+    }
+    #[inline(always)]
+    unsafe fn lane0_set(self) -> bool {
+        i16x8_extract_lane::<0>(self.0) != 0
     }
 }
 
-/// See [`find_error_block`].
-#[inline]
-pub(crate) fn utf8_find_error_block(bytes: &[u8]) -> Option<usize> {
-    // SAFETY: see the top of the file.
-    unsafe { find_error_block::<U8x16>(bytes) }
+impl<const LE: bool> Utf16Vector<LE> for U16x8 {
+    type Mask = M16x8;
+    type Probe = v128;
+    const LANES: usize = 8;
+
+    #[inline(always)]
+    unsafe fn load(ptr: *const u16) -> Self {
+        // SAFETY: see the top of the file.
+        Self(unsafe { v128_load(ptr.cast()) })
+    }
+    #[inline(always)]
+    unsafe fn store(self, ptr: *mut u16) {
+        // SAFETY: see the top of the file.
+        unsafe { v128_store(ptr.cast(), self.0) }
+    }
+    #[inline(always)]
+    unsafe fn probe(self) -> v128 {
+        i16x8_eq(v128_and(self.0, splat_unit::<LE>(0xF800)), splat_unit::<LE>(0xD800))
+    }
+    #[inline(always)]
+    unsafe fn combine(a: v128, b: v128) -> v128 {
+        v128_or(a, b)
+    }
+    #[inline(always)]
+    unsafe fn any_surrogate(probe: v128) -> bool {
+        v128_any_true(probe)
+    }
+    #[inline(always)]
+    unsafe fn classify(self) -> (M16x8, M16x8) {
+        let masked = v128_and(self.0, splat_unit::<LE>(0xFC00));
+        (
+            M16x8(i16x8_eq(masked, splat_unit::<LE>(0xD800))),
+            M16x8(i16x8_eq(masked, splat_unit::<LE>(0xDC00))),
+        )
+    }
+    #[inline(always)]
+    unsafe fn replace(self, mask: M16x8) -> Self {
+        Self(select(mask.0, splat_unit::<LE>(REPLACEMENT), self.0))
+    }
+
+    utf16_backend!(@out_of_line U16x8);
 }
 
-/// See [`locate_error_simd`].
-#[cold]
-#[inline(never)]
-pub(crate) fn utf8_locate_error(bytes: &[u8], block: usize) -> crate::Utf8Error {
-    // SAFETY: see the top of the file.
-    unsafe { locate_error_simd::<U8x16>(bytes, block) }
-}
-
-/// See [`to_well_formed_streaming_into`].
-#[cfg(feature = "alloc")]
-#[cold]
-#[inline(never)]
-pub(crate) fn utf8_to_well_formed_into(
-    bytes: &[u8],
-    first_block: usize,
-    out: &mut alloc::vec::Vec<u8>,
-) {
-    // SAFETY: see the top of the file.
-    unsafe { to_well_formed_streaming_into::<U8x16>(bytes, first_block, out) }
-}
-
-/// See [`find_lone_generic`].
-#[inline]
-pub(crate) fn utf16_find_lone(s: &[u16]) -> Option<usize> {
-    // SAFETY: see the top of the file.
-    unsafe { find_lone_generic::<U16x16>(s) }
-}
-
-/// See [`fix_generic`].
-///
-/// # Safety
-/// Same as [`fix_generic`], minus the CPU requirement.
-#[inline]
-pub(crate) unsafe fn utf16_fix<const IN_PLACE: bool>(
-    src: *const u16,
-    dst: *mut u16,
-    len: usize,
-    start: usize,
-) {
-    // SAFETY: forwarded from the caller.
-    unsafe { fix_generic::<U16x16, IN_PLACE>(src, dst, len, start) }
-}
+utf8_backend!(U8x16, #[inline(always)]);
+utf16_backend!(U16x16 | U16x8, #[inline(always)]);
