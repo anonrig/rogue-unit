@@ -105,7 +105,7 @@ def main():
         "",
         "- [`std`](https://doc.rust-lang.org/std/str/fn.from_utf8.html): the Rust standard library",
         "  (`str::from_utf8`, `char::decode_utf16`, `String::from_utf8_lossy`).",
-        "- [simdutf](https://github.com/simdutf/simdutf) 7.7.1: the C++ library used by Node.js,",
+        "- [simdutf](https://github.com/simdutf/simdutf) 9.6.0: the C++ library used by Node.js,",
         "  Bun and WebKit. It is compiled with `-O3` and called through a thin `extern \"C\"` shim",
         "  (`bench/cpp/shim.cpp`), and selects its NEON kernels at run time, as in production.",
         "- [simdutf8](https://github.com/rusticstuff/simdutf8) 0.1.5: a Rust port of the same UTF-8",
