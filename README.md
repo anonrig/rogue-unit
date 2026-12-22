@@ -55,10 +55,11 @@ Rust 1.100, `lto = "fat"`, `codegen-units = 1`). In each row, the fastest result
 | UTF-8 validation, Latin text | **41.5** | 13.7 (simdutf) | 11.1× |
 | UTF-8 validation, CJK text | **27.5** | 13.5 (simdutf8::compat) | 11.2× |
 | UTF-8 validation, ASCII | **189** | 189 (simdutf8::compat) | 3.1× |
-| `isWellFormed`, no surrogates | **164** | 60.6 (simdutf) | 20.3× |
-| `isWellFormed`, emoji | **79.6** | 45.3 (simdutf) | 8.8× |
-| `toWellFormed`, well-formed input | **77.2** | 45.3 (simdutf) | 59× |
-| `toWellFormed`, a lone surrogate every 256 units | **55.5** | 28.4 (simdutf) | 46× |
+| `isWellFormed`, no surrogates | **164** | 63.2 (simdutf) | 20.6× |
+| `isWellFormed`, emoji | **82.8** | 45.1 (simdutf) | 10.2× |
+| `toWellFormed`, well-formed input | **82.1** | 45.2 (simdutf) | 66× |
+| `toWellFormed` into a buffer, a chat with emoji | **59.1** | 51.2 (simdutf) | 23× |
+| `toWellFormed`, a lone surrogate every 256 units | **60.9** | 28.1 (simdutf) | 51× |
 
 ### Competitors
 
@@ -163,37 +164,37 @@ the output.
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **31.92** | 10.02 | 5.37 | 10.63 | 5.79 |
-| 512 units | **162** | 17.78 | 5.28 | 51.12 | 7.53 |
-| 32 Kiunits | **164** | 18.32 | 5.95 | 60.60 | 8.08 |
-| 512 Kiunits | **125** | 17.98 | 5.99 | 60.14 | 8.07 |
+| 16 units | **32.95** | 10.07 | 5.63 | 10.87 | 6.16 |
+| 512 units | **162** | 17.99 | 5.52 | 53.19 | 7.83 |
+| 32 Kiunits | **164** | 18.44 | 6.23 | 63.16 | 8.00 |
+| 512 Kiunits | **123** | 18.44 | 6.20 | 60.29 | 8.36 |
 
 #### `cjk`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **31.83** | 9.86 | 5.35 | 10.27 | 5.95 |
-| 512 units | **160** | 17.80 | 5.24 | 51.27 | 7.38 |
-| 32 Kiunits | **161** | 18.27 | 6.05 | 60.70 | 8.11 |
-| 512 Kiunits | **124** | 18.12 | 6.04 | 59.55 | 8.08 |
+| 16 units | **32.24** | 9.86 | 5.43 | 10.54 | 6.10 |
+| 512 units | **160** | 17.79 | 5.37 | 52.08 | 7.59 |
+| 32 Kiunits | **164** | 18.28 | 6.12 | 61.41 | 8.25 |
+| 512 Kiunits | **124** | 18.27 | 6.08 | 60.70 | 8.21 |
 
 #### `emoji`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **25.48** | 5.55 | 6.00 | 9.82 | 8.52 |
-| 512 units | **59.77** | 7.09 | 7.32 | 40.03 | 7.79 |
-| 32 Kiunits | **79.64** | 7.49 | 7.55 | 45.31 | 9.04 |
-| 512 Kiunits | **81.21** | 7.49 | 7.59 | 45.03 | 8.94 |
+| 16 units | **25.62** | 5.14 | 6.33 | 10.10 | 7.62 |
+| 512 units | **59.90** | 7.16 | 7.33 | 40.17 | 8.01 |
+| 32 Kiunits | **82.85** | 7.42 | 7.27 | 45.11 | 8.10 |
+| 512 Kiunits | **80.99** | 7.50 | 7.59 | 45.51 | 8.87 |
 
 #### `mixed`
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| 16 units | **31.78** | 10.02 | 5.41 | 9.99 | 5.88 |
-| 512 units | **58.78** | 15.51 | 5.23 | 40.45 | 6.91 |
-| 32 Kiunits | **79.75** | 15.68 | 6.08 | 45.67 | 6.89 |
-| 512 Kiunits | **79.23** | 15.62 | 6.02 | 45.58 | 6.85 |
+| 16 units | **32.17** | 9.83 | 5.28 | 10.65 | 5.98 |
+| 512 units | **55.88** | 15.33 | 6.13 | 40.34 | 6.94 |
+| 32 Kiunits | **83.14** | 15.74 | 6.16 | 45.64 | 7.00 |
+| 512 Kiunits | **83.21** | 15.67 | 6.07 | 45.35 | 6.76 |
 
 ### UTF-16 `toWellFormed` (32 Ki code units)
 
@@ -204,25 +205,25 @@ equivalent is to validate first, then allocate and convert only if the input is 
 
 | input | **rogue-unit (Cow)** | simdutf (C++) validate+convert | std (collect) |
 |---|---:|---:|---:|
-| lone-every-16 | **28.49** | 21.07 | 1.15 |
-| lone-every-256 | **55.53** | 28.35 | 1.22 |
-| lone-every-4096 | **53.79** | 29.10 | 1.25 |
-| valid-ascii | **163** | 61.20 | 1.32 |
-| valid-cjk | **163** | 60.93 | 1.34 |
-| valid-emoji | **79.99** | 45.35 | 1.36 |
-| valid-mixed | **77.22** | 45.33 | 1.30 |
+| lone-every-16 | **37.42** | 20.82 | 1.10 |
+| lone-every-256 | **60.87** | 28.11 | 1.19 |
+| lone-every-4096 | **55.58** | 28.92 | 1.18 |
+| valid-ascii | **158** | 59.79 | 1.24 |
+| valid-cjk | **163** | 57.77 | 1.25 |
+| valid-emoji | **83.18** | 45.30 | 1.34 |
+| valid-mixed | **82.06** | 45.19 | 1.24 |
 
 #### Into a caller-provided buffer (every code unit is written)
 
 | input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
 |---|---:|---:|---:|---:|---:|
-| lone-every-16 | 32.64 | 6.79 | 3.12 | **35.31** | 2.24 |
-| lone-every-256 | **62.90** | 11.08 | 3.26 | 58.42 | 2.43 |
-| lone-every-4096 | **62.19** | 12.89 | 3.54 | 61.27 | 2.52 |
-| valid-ascii | 104 | 15.54 | 6.76 | **106** | 3.40 |
-| valid-cjk | **119** | 15.65 | 3.78 | 108 | 3.37 |
-| valid-emoji | **78.81** | 7.07 | 6.53 | 67.43 | 2.60 |
-| valid-mixed | **79.74** | 13.64 | 3.64 | 66.46 | 2.56 |
+| lone-every-16 | **40.65** | 6.72 | 3.23 | 35.61 | 2.18 |
+| lone-every-256 | **69.31** | 11.06 | 3.32 | 61.20 | 2.44 |
+| lone-every-4096 | **67.23** | 12.82 | 3.60 | 61.57 | 2.56 |
+| valid-ascii | **118** | 15.52 | 6.02 | 98.10 | 3.34 |
+| valid-cjk | **114** | 15.57 | 3.75 | 102 | 3.12 |
+| valid-emoji | **79.33** | 6.65 | 6.38 | 66.29 | 2.66 |
+| valid-mixed | **78.99** | 13.37 | 3.63 | 64.13 | 2.53 |
 
 #### In place
 
@@ -231,13 +232,32 @@ timed region.
 
 | input | **rogue-unit** | encoding_rs |
 |---|---:|---:|
-| lone-every-16 | **31.00** | 7.16 |
-| lone-every-256 | **61.94** | 12.37 |
-| lone-every-4096 | **58.25** | 14.20 |
-| valid-ascii | **115** | 18.08 |
-| valid-cjk | **113** | 18.02 |
-| valid-emoji | **79.93** | 7.47 |
-| valid-mixed | **78.93** | 15.32 |
+| lone-every-16 | **40.15** | 7.25 |
+| lone-every-256 | **68.03** | 12.13 |
+| lone-every-4096 | **66.56** | 14.44 |
+| valid-ascii | **115** | 18.20 |
+| valid-cjk | **115** | 18.17 |
+| valid-emoji | **82.34** | 7.37 |
+| valid-mixed | **81.57** | 15.35 |
+
+### UTF-16 text that the CPU has not seen before (32 Ki code units)
+
+The inputs above are so short that the CPU learns by heart which branches they take, and
+that hides what it costs to predict one wrong. Here, the text is different each time:
+
+- `chat`: messages of about 120 code units in four scripts. A third of them end with emoji.
+- `lone-random-N`: a chat with lone surrogates at random places, *N* code units apart on
+  average.
+
+`toWellFormed` writes to a caller-provided buffer.
+
+| input | **rogue-unit** | encoding_rs | naive | simdutf (C++) | std |
+|---|---:|---:|---:|---:|---:|
+| isWellFormed, chat | **77.59** | 11.54 | 5.16 | 46.10 | 6.75 |
+| toWellFormed, chat | **59.14** | 9.79 | 3.52 | 51.17 | 2.61 |
+| toWellFormed, lone-random-16 | **38.84** | 1.92 | 1.83 | 10.60 | 1.58 |
+| toWellFormed, lone-random-256 | **29.18** | 7.43 | 3.18 | 24.94 | 2.43 |
+| toWellFormed, lone-random-4096 | **51.93** | 9.33 | 3.51 | 47.32 | 2.59 |
 
 ### Backends compared
 
@@ -258,16 +278,16 @@ API. To run them: `cargo +nightly bench -p rogue-unit-bench --features portable-
 
 | input | neon | portable | scalar |
 |---|---:|---:|---:|
-| ascii | **164** | 158 | 36.72 |
-| emoji | **80.67** | 70.14 | 13.10 |
-| mixed | **79.80** | 69.93 | 28.72 |
+| ascii | **163** | 157 | 36.76 |
+| emoji | **82.79** | 71.42 | 12.95 |
+| mixed | **82.92** | 72.03 | 28.54 |
 
 #### UTF-16 `toWellFormed` into a buffer (32 Ki units)
 
 | input | neon | portable | scalar |
 |---|---:|---:|---:|
-| lone-every-256 | **63.25** | 56.63 | 16.76 |
-| valid-emoji | **79.25** | 68.93 | 12.35 |
+| lone-every-256 | **69.08** | 54.57 | 16.81 |
+| valid-emoji | **76.18** | 70.33 | 12.27 |
 
 <!-- RESULTS:END -->
 
@@ -311,12 +331,24 @@ followed by a low surrogate (`0xDC00..=0xDFFF`), or a low surrogate not preceded
 high one. So text is well-formed iff every two neighbours match: `is_high(s[j - 1]) ==
 is_low(s[j])`. Like in UTF-8, what the text is like picks the check (`src/utf16/simd.rs`):
 
-1. **Clean**: are there any surrogates at all? 8 vectors at a time. Most text stops here.
-2. **Paired**: does everything match? 4 to 16 blocks of 4 vectors at a time. Emoji-heavy and
+1. **Clean**: are there any surrogates at all? Most text stops here.
+2. **Paired**: does everything match? Up to 16 blocks of 4 vectors at a time. Emoji-heavy and
    mixed HTML text stops here.
-3. **Broken**: blocks are looked at one by one after a lone surrogate. If there are few, they
-   are patched one at a time, with a bit mask. Runs of blocks with many are written without
-   branches.
+3. **Broken**: near a lone surrogate, blocks are looked at one by one, and patched with a bit
+   mask. If one has several of them, the next blocks are written without looking where they are:
+   every vector is computed as if it had some, without any branch.
+
+Which check comes next is a guess from what the text was like so far, and the CPU has to guess
+the same to keep going. In text that it has not seen before, it often cannot. On an Apple M5, a
+wrong guess then takes as long as checking about 500 code units for pairs. So once there are
+emoji, it takes a while until the next look for text without any, and four times longer whenever
+that look was not worth it.
+
+On AArch64 and in WebAssembly, all of this is one loop, in which the same instructions load the
+text for each kind of check. Apple's CPUs learn what to load ahead by the address of the
+instruction that loads, and start over when another loop does, which costs up to 30% on long
+text with a few emoji. Other CPUs would have more to do for each block in such a loop, so they
+get one for each kind of text.
 
 Surrogates can be told by their high bytes. NEON, LSX, LASX, WebAssembly, `core::simd` and
 AVX-512 VBMI pack those of two vectors into one (`uzp2`, `vpermt2b`, ...), so that one
