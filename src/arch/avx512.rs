@@ -338,6 +338,7 @@ impl<const LE: bool> Utf16Vector<LE> for U16x32 {
     type Mask = M32;
     type Probe = __m512i;
     const LANES: usize = 32;
+    const RELOADS: bool = true;
 
     #[inline(always)]
     unsafe fn load(ptr: *const u16) -> Self {
@@ -381,13 +382,14 @@ impl<const LE: bool> Utf16Vector<LE> for U16x32 {
         Self(unsafe { _mm512_mask_mov_epi16(self.0, mask.0, splat_unit::<LE>(REPLACEMENT)) })
     }
     #[inline(always)]
-    unsafe fn replace_in_place(self, mask: M32, ptr: *mut u16) {
+    unsafe fn replace_in_place(self, mask: M32, ptr: *mut u16) -> bool {
         // SAFETY: see above.
         unsafe {
             if mask.0 != 0 {
                 _mm512_mask_storeu_epi16(ptr.cast(), mask.0, splat_unit::<LE>(REPLACEMENT));
             }
         }
+        mask.0 != 0
     }
     #[inline(always)]
     unsafe fn all_paired<const COPY: bool>(src: *const u16, dst: *mut u16, blocks: usize) -> bool {
@@ -494,12 +496,12 @@ impl<const LE: bool> Utf16Vector<LE> for U16x64 {
         }
     }
     #[inline(always)]
-    unsafe fn replace_in_place(self, mask: M64, ptr: *mut u16) {
+    unsafe fn replace_in_place(self, mask: M64, ptr: *mut u16) -> bool {
         // SAFETY: see above.
         unsafe {
             let (low, high) = (M32(mask.0 as __mmask32), M32((mask.0 >> 32) as __mmask32));
-            <U16x32 as Utf16Vector<LE>>::replace_in_place(U16x32(self.0), low, ptr);
-            <U16x32 as Utf16Vector<LE>>::replace_in_place(U16x32(self.1), high, ptr.add(32));
+            <U16x32 as Utf16Vector<LE>>::replace_in_place(U16x32(self.0), low, ptr)
+                | <U16x32 as Utf16Vector<LE>>::replace_in_place(U16x32(self.1), high, ptr.add(32))
         }
     }
 

@@ -184,6 +184,31 @@ fn utf16_random_differential_stretches() {
     }
 }
 
+/// The same with stretches that are so long that backends settle on a way to process them, and may
+/// not look for another one for tens of thousands of code units.
+#[test]
+fn utf16_random_differential_long_stretches() {
+    let mut rng = Rng::new(0x1046_57E7);
+    for _ in 0..40 {
+        let mut s = vec![];
+        for _ in 0..=rng.below(3) {
+            // One of this many code units is a pair, or a lone surrogate.
+            let pairs = rng.pick(&[2, 50, 1_000, usize::MAX]);
+            let lone = rng.pick(&[20, 200, 2_000, 20_000, usize::MAX]);
+            for _ in 0..rng.below(100_000) {
+                if rng.below(lone) == 0 {
+                    s.push(rng.pick(&[0xD800, 0xDBFF, 0xDC00, 0xDFFF]));
+                } else if rng.below(pairs) == 0 {
+                    s.extend_from_slice(&[0xD83D, 0xDE00]);
+                } else {
+                    s.push(0x61);
+                }
+            }
+        }
+        check_utf16(&s);
+    }
+}
+
 /// Every sequence of up to 3 units drawn from the values where the rules change, at
 /// offsets across every vector boundary, inside ASCII and inside valid pairs.
 #[test]

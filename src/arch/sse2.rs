@@ -259,6 +259,7 @@ impl<const LE: bool> Utf16Vector<LE> for U16x8 {
     type Mask = M16x8;
     type Probe = __m128i;
     const LANES: usize = 8;
+    const RELOADS: bool = true;
 
     #[inline(always)]
     unsafe fn load(ptr: *const u16) -> Self {

@@ -3,18 +3,19 @@
 //! NEON is part of the AArch64 baseline, so this backend needs no runtime detection.
 
 use core::arch::aarch64::{
-    uint8x16_t, uint16x8_t, vabaq_u8, vaddq_u8, vandq_u8, vandq_u16, vbicq_u8, vbicq_u16,
-    vbslq_u16, vceqq_u8, vceqq_u16, vcgeq_u8, vcltzq_s8, vdupq_n_u8, vdupq_n_u16, veorq_u8,
-    veorq_u16, vextq_u8, vextq_u16, vget_lane_u64, vgetq_lane_u8, vgetq_lane_u16, vgetq_lane_u64,
-    vld1q_u8, vmaxq_u8, vmaxvq_u8, vminq_u8, vminvq_u8, vorrq_u8, vorrq_u16, vpaddq_u8, vpmaxq_u32,
-    vqaddq_s8, vqsubq_u8, vqtbl1q_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8,
+    uint8x16_t, uint16x8_t, vabaq_u8, vabdq_u8, vaddq_u8, vandq_u8, vandq_u16, vbicq_u8, vbicq_u16,
+    vbslq_u8, vbslq_u16, vceqq_u8, vceqq_u16, vcgeq_u8, vcltzq_s8, vdupq_n_u8, vdupq_n_u16,
+    veorq_u8, veorq_u16, vextq_u8, vextq_u16, vget_lane_u64, vgetq_lane_u8, vgetq_lane_u16,
+    vgetq_lane_u64, vld1q_u8, vmaxq_u8, vmaxvq_u8, vminq_u8, vminvq_u8, vorrq_u8, vorrq_u16,
+    vpmaxq_u32, vqaddq_s8, vqsubq_u8, vqtbl1q_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8,
     vreinterpretq_u8_s8, vreinterpretq_u8_u16, vreinterpretq_u16_u8, vreinterpretq_u32_u8,
     vreinterpretq_u64_u8, vreinterpretq_u64_u32, vshrn_n_u16, vshrq_n_u8, vst1q_u8, vsubq_u8,
     vtstq_u8, vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
 };
+use core::arch::asm;
 
 #[cfg(feature = "alloc")]
-use core::arch::aarch64::vceqzq_u8;
+use core::arch::aarch64::{vceqzq_u8, vpaddq_u8};
 
 #[cfg(feature = "alloc")]
 use crate::utf8::lossy::Rewrite;
@@ -22,7 +23,7 @@ use crate::{
     utf8::simd::{BlockKind, KeiserLemire, Lookup, Utf8Vector, load_short},
     utf16::{
         scalar::{is_high, read},
-        simd::{REPLACEMENT, Utf16Mask, Utf16Vector},
+        simd::{REPLACEMENT, Utf16Mask, Utf16Vector, load4, store4},
     },
 };
 
@@ -219,6 +220,7 @@ impl Rewrite for uint8x16_t {
 }
 
 /// One bit for each of the 64 bytes of `mask`, which must all be `0x00` or `0xFF`.
+#[cfg(feature = "alloc")]
 #[inline(always)]
 unsafe fn bitmask64(mask: [uint8x16_t; 4]) -> u64 {
     static BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -229,6 +231,15 @@ unsafe fn bitmask64(mask: [uint8x16_t; 4]) -> u64 {
         let sum = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
         u64::from_le(vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sum, sum))))
     }
+}
+
+/// `mask`, but LLVM does not know anymore that each lane is all ones or all zeros. It would use
+/// that to "simplify" what is done with the mask, to two or three times as many instructions.
+#[inline(always)]
+unsafe fn opaque(mut mask: uint8x16_t) -> uint8x16_t {
+    // SAFETY: this is no instruction at all.
+    unsafe { asm!("/* {:v} */", inout(vreg) mask, options(pure, nomem, nostack, preserves_flags)) };
+    mask
 }
 
 /// 16 code units, as they are in memory.
@@ -290,9 +301,46 @@ impl Utf16Mask for uint8x16_t {
         unsafe { vgetq_lane_u8::<0>(self) != 0 }
     }
     #[inline(always)]
-    unsafe fn bitmask4(m: [Self; 4]) -> Option<u64> {
+    unsafe fn differ4(a: [Self; 4], b: [Self; 4]) -> bool {
+        // `uaba` (add the absolute difference) does the work of an `eor` and an `orr`. It adds 255
+        // to a lane that differs, which is -1, so 4 of them cannot cancel each other out.
         // SAFETY: see the top of the file.
-        Some(unsafe { bitmask64(m) })
+        unsafe {
+            let first = vabaq_u8(vabdq_u8(a[0], b[0]), a[1], b[1]);
+            Utf8Vector::any(vabaq_u8(vabaq_u8(first, a[2], b[2]), a[3], b[3]))
+        }
+    }
+    #[inline(always)]
+    unsafe fn bitmask4(m: [Self; 4]) -> Option<u64> {
+        // Each byte gets the bits of one lane of the 4 masks, twice, and `shrn` drops one of those.
+        // In assembly, because LLVM knows what is in the masks, and makes something longer of it.
+        let [mut m0, mut m1, mut m2, mut m3] = m;
+        // SAFETY: see the top of the file.
+        unsafe {
+            asm!(
+                "sri {m3:v}.16b, {m2:v}.16b, #1",
+                "sri {m1:v}.16b, {m0:v}.16b, #1",
+                "sri {m3:v}.16b, {m1:v}.16b, #2",
+                "sri {m3:v}.16b, {m3:v}.16b, #4",
+                "shrn {m3:v}.8b, {m3:v}.8h, #4",
+                m0 = inout(vreg) m0,
+                m1 = inout(vreg) m1,
+                m2 = inout(vreg) m2,
+                m3 = inout(vreg) m3,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            let _ = (m0, m1, m2);
+            Some(u64::from_le(vgetq_lane_u64::<0>(vreinterpretq_u64_u8(m3))))
+        }
+    }
+    #[inline(always)]
+    fn take_lane(bitmask: &mut u64) -> usize {
+        // The highest bit, because it takes two instructions to count zeros from the other end. Bit
+        // `4 * j + k` is for lane `j` of `m[k]`, so with this many zeros before it, `j` is
+        // `15 - zeros / 4` and `k` is `3 - zeros % 4`.
+        let zeros = bitmask.leading_zeros();
+        *bitmask &= u64::MAX >> 1 >> zeros;
+        63 - (zeros % 4 * 16 + zeros / 4) as usize
     }
 }
 
@@ -300,6 +348,9 @@ impl<const LE: bool> Utf16Vector<LE> for U16x16 {
     type Mask = uint8x16_t;
     type Probe = uint8x16_t;
     const LANES: usize = 16;
+    const ONE_LOOP: bool = true;
+    // Measured on an Apple M5. CPUs that are not as wide most likely have less to lose.
+    const PATIENCE: usize = if cfg!(target_vendor = "apple") { 16 } else { 8 };
 
     #[inline(always)]
     unsafe fn load(ptr: *const u16) -> Self {
@@ -315,6 +366,34 @@ impl<const LE: bool> Utf16Vector<LE> for U16x16 {
             vst1q_u8(ptr, self.0);
             vst1q_u8(ptr.add(16), self.1);
         }
+    }
+    // Not on watches with 32-bit pointers: those leave the upper half of the register undefined.
+    #[cfg(all(target_vendor = "apple", target_pointer_width = "64"))]
+    #[inline(always)]
+    unsafe fn load4_to_copy(ptr: *const u16) -> [Self; 4] {
+        // `ldnp` is `ldp` with the hint that this memory is not needed again soon. That makes an M5
+        // copy up to a third faster from the L2 cache or memory. Apple's `memcpy` does it too.
+        let (v0, v1, v2, v3, v4, v5, v6, v7);
+        // SAFETY: see the top of the file; this reads the 128 bytes of the block.
+        unsafe {
+            asm!(
+                "ldnp {v0:q}, {v1:q}, [{ptr}]",
+                "ldnp {v2:q}, {v3:q}, [{ptr}, #32]",
+                "ldnp {v4:q}, {v5:q}, [{ptr}, #64]",
+                "ldnp {v6:q}, {v7:q}, [{ptr}, #96]",
+                ptr = in(reg) ptr,
+                v0 = lateout(vreg) v0,
+                v1 = lateout(vreg) v1,
+                v2 = lateout(vreg) v2,
+                v3 = lateout(vreg) v3,
+                v4 = lateout(vreg) v4,
+                v5 = lateout(vreg) v5,
+                v6 = lateout(vreg) v6,
+                v7 = lateout(vreg) v7,
+                options(pure, readonly, nostack, preserves_flags)
+            );
+        }
+        [Self(v0, v1), Self(v2, v3), Self(v4, v5), Self(v6, v7)]
     }
     #[inline(always)]
     unsafe fn probe(self) -> uint8x16_t {
@@ -342,14 +421,14 @@ impl<const LE: bool> Utf16Vector<LE> for U16x16 {
     }
     #[inline(always)]
     unsafe fn replace(self, mask: uint8x16_t) -> Self {
-        // Set lanes become `0xFFFF` and then `0xFFFD`, with `bic` and `orr`, because LLVM makes
-        // `bsl` recompute the mask first.
         // SAFETY: see the top of the file.
         unsafe {
-            let two = if LE { 2u16.to_le() } else { 2u16.to_be() };
-            let two = vreinterpretq_u8_u16(vdupq_n_u16(two));
-            let replace = |v, mask| vorrq_u8(vbicq_u8(v, mask), vbicq_u8(mask, two));
-            Self(replace(self.0, vzip1q_u8(mask, mask)), replace(self.1, vzip2q_u8(mask, mask)))
+            let mask = opaque(mask);
+            let with = opaque(vreinterpretq_u8_u16(splat_unit::<LE>(REPLACEMENT)));
+            Self(
+                vbslq_u8(vzip1q_u8(mask, mask), with, self.0),
+                vbslq_u8(vzip2q_u8(mask, mask), with, self.1),
+            )
         }
     }
     #[inline(always)]
@@ -364,12 +443,15 @@ impl<const LE: bool> Utf16Vector<LE> for U16x16 {
             let mut prev = <uint8x16_t as Utf16Mask>::splat(before);
             let mut mismatch = [vdupq_n_u8(0); 4];
             for b in 0..blocks {
-                for (k, mismatch) in mismatch.iter_mut().enumerate() {
-                    let at = 64 * b + 16 * k;
-                    let v = <Self as Utf16Vector<LE>>::load(src.add(at));
-                    if COPY {
-                        <Self as Utf16Vector<LE>>::store(v, dst.add(at));
-                    }
+                let at = 64 * b;
+                let v = if COPY {
+                    let v = <Self as Utf16Vector<LE>>::load4_to_copy(src.add(at));
+                    store4::<LE, Self>(&v, dst.add(at));
+                    v
+                } else {
+                    load4::<LE, Self>(src.add(at))
+                };
+                for (v, mismatch) in v.into_iter().zip(&mut mismatch) {
                     let (high, low) = <Self as Utf16Vector<LE>>::classify(v);
                     *mismatch = vabaq_u8(*mismatch, high.prev1(prev), low);
                     prev = high;
