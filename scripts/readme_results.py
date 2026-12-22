@@ -68,6 +68,7 @@ def main():
     emoji16 = "utf16/is_well_formed/emoji"
     ascii16 = "utf16/is_well_formed/ascii"
     cow = "utf16/to_well_formed"
+    unseen = "utf16/unseen"
 
     md = [
         "## Benchmarks",
@@ -97,6 +98,8 @@ def main():
         f"| `toWellFormed`, well-formed input | {fmt_ours(cow, 'valid-mixed', 'rogue-unit (Cow)')} | "
         f"{best(cow, 'valid-mixed')} | "
         f"{v(cow, 'valid-mixed', 'rogue-unit (Cow)') / v(cow, 'valid-mixed', 'std (collect)'):.0f}× |",
+        f"| `toWellFormed` into a buffer, a chat with emoji | {fmt_ours(unseen, 'toWellFormed, chat')} | "
+        f"{best(unseen, 'toWellFormed, chat')} | {ratio(unseen, 'toWellFormed, chat', 'std'):.0f}× |",
         f"| `toWellFormed`, a lone surrogate every 256 units | {fmt_ours(cow, 'lone-every-256', 'rogue-unit (Cow)')} | "
         f"{best(cow, 'lone-every-256')} | "
         f"{v(cow, 'lone-every-256', 'rogue-unit (Cow)') / v(cow, 'lone-every-256', 'std (collect)'):.0f}× |",
@@ -173,6 +176,19 @@ def main():
         "timed region.",
         "",
         t("utf16/to_well_formed_in_place"),
+        "",
+        "### UTF-16 text that the CPU has not seen before (32 Ki code units)",
+        "",
+        "The inputs above are so short that the CPU learns by heart which branches they take, and",
+        "that hides what it costs to predict one wrong. Here, the text is different each time:",
+        "",
+        "- `chat`: messages of about 120 code units in four scripts. A third of them end with emoji.",
+        "- `lone-random-N`: a chat with lone surrogates at random places, *N* code units apart on",
+        "  average.",
+        "",
+        "`toWellFormed` writes to a caller-provided buffer.",
+        "",
+        t(unseen),
         "",
         "### Backends compared",
         "",
