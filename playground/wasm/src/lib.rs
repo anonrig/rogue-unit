@@ -1,7 +1,7 @@
 //! Minimal zero-dependency WebAssembly (`wasm32-unknown-unknown`) C-ABI bindings for
 //! `rogue-unit`, compiled with SIMD128 for both Cloudflare Workers and browsers.
 
-use std::{borrow::Cow, cell::RefCell};
+use std::{cell::RefCell, mem};
 
 use rogue_unit::{Backend, utf8, utf16};
 
@@ -82,13 +82,17 @@ pub extern "C" fn prepare_input(byte_len: usize) -> *mut u8 {
     })
 }
 
-/// Execute `rogue-unit` validation and `to_well_formed` on the prepared input buffer.
+/// Execute `rogue-unit` validation and `to_well_formed` on the prepared input buffer. The output
+/// buffer is reused, so this only allocates if the output is longer than any before it.
 ///
 /// Modes:
-/// - `0`: UTF-8 (`utf8::validate` + `utf8::to_well_formed`)
-/// - `1`: UTF-16 native `&[u16]` (`utf16::first_lone_surrogate` + `utf16::to_well_formed`)
-/// - `2`: UTF-16LE bytes (`utf16::first_lone_surrogate_le_bytes` + `utf16::to_well_formed_le_bytes`)
-/// - `3`: UTF-16BE bytes (`utf16::first_lone_surrogate_be_bytes` + `utf16::to_well_formed_be_bytes`)
+/// - `0`: UTF-8 (`utf8::validate` + `utf8::to_well_formed_into`)
+/// - `1`: UTF-16 native `&[u16]` (`utf16::first_lone_surrogate`)
+/// - `2`: UTF-16LE bytes (`utf16::first_lone_surrogate_le_bytes`)
+/// - `3`: UTF-16BE bytes (`utf16::first_lone_surrogate_be_bytes`)
+///
+/// The modes for UTF-16 copy the input and then replace in the copy
+/// (`utf16::to_well_formed_le_bytes_in_place`, or the same for UTF-16BE).
 ///
 /// Returns `1` if well-formed, `0` if invalid, or `2` on invalid mode / length.
 #[unsafe(no_mangle)]
@@ -116,24 +120,21 @@ pub extern "C" fn run(mode: u32, byte_len: usize) -> u32 {
                 let bytes =
                     unsafe { core::slice::from_raw_parts(s.input.as_ptr().cast::<u8>(), byte_len) };
                 match utf8::validate(bytes) {
-                    Ok(_) => {
-                        s.is_valid = 1;
-                    }
+                    Ok(_) => s.output.extend_from_slice(bytes),
                     Err(err) => {
                         s.is_valid = 0;
+                        s.was_borrowed = 0;
                         s.error_pos = err.valid_up_to() as i32;
                         s.error_len = err.error_len().map_or(-1, |n| n as i32);
+                        // The buffer is empty, so it is valid UTF-8.
+                        let mut out =
+                            String::from_utf8(mem::take(&mut s.output)).unwrap_or_default();
+                        utf8::to_well_formed_into(bytes, &mut out);
+                        s.output = out.into_bytes();
+                        let invalid = utf8::chunks(bytes).filter(|c| !c.invalid().is_empty());
+                        s.replacements = invalid.count() as u32;
                     }
                 }
-                let out = utf8::to_well_formed(bytes);
-                s.was_borrowed = u32::from(matches!(out, Cow::Borrowed(_)));
-                if s.is_valid == 0 {
-                    // Count U+FFFD (EF BF BD) introduced vs original valid U+FFFD occurrences.
-                    let in_fffd = count_subslice(bytes, "\u{FFFD}".as_bytes());
-                    let out_fffd = count_subslice(out.as_bytes(), "\u{FFFD}".as_bytes());
-                    s.replacements = out_fffd.saturating_sub(in_fffd) as u32;
-                }
-                s.output.extend_from_slice(out.as_bytes());
                 s.is_valid
             }
             1 => {
@@ -151,23 +152,8 @@ pub extern "C" fn run(mode: u32, byte_len: usize) -> u32 {
                     s.error_len = 1;
                     s.odd_trailing_byte = 1;
                 }
-                let out = utf16::to_well_formed(units);
-                s.was_borrowed = u32::from(!odd && matches!(out, Cow::Borrowed(_)));
-                let mut diffs = 0u32;
-                for (&a, &b) in units.iter().zip(out.iter()) {
-                    if a != b {
-                        diffs += 1;
-                    }
-                }
-                s.output.reserve(out.len() * 2 + usize::from(odd) * 2);
-                for &u in out.iter() {
-                    s.output.extend_from_slice(&u.to_le_bytes());
-                }
-                if odd {
-                    s.output.extend_from_slice(&0xFFFDu16.to_le_bytes());
-                    diffs += 1;
-                }
-                s.replacements = diffs;
+                // WebAssembly is little-endian.
+                replace_utf16_bytes::<true>(s, byte_len);
                 s.is_valid
             }
             2 => run_utf16_bytes::<true>(s, byte_len),
@@ -192,45 +178,32 @@ fn run_utf16_bytes<const LE: bool>(s: &mut State, byte_len: usize) -> u32 {
         s.error_pos = pos as i32;
         s.error_len = if odd && pos == byte_len - 1 { 1 } else { 2 };
     }
-    let even_len = byte_len & !1;
-    let even_slice = &bytes[..even_len];
-    let out = if LE {
-        utf16::to_well_formed_le_bytes(even_slice)
-    } else {
-        utf16::to_well_formed_be_bytes(even_slice)
-    };
-    s.was_borrowed = u32::from(!odd && matches!(out, Cow::Borrowed(_)));
-    let mut diffs = 0u32;
-    for (a, b) in even_slice.as_chunks::<2>().0.iter().zip(out.as_chunks::<2>().0) {
-        if a != b {
-            diffs += 1;
-        }
-    }
-    s.output.extend_from_slice(&out);
-    if odd {
-        let repl = if LE { 0xFFFDu16.to_le_bytes() } else { 0xFFFDu16.to_be_bytes() };
-        s.output.extend_from_slice(&repl);
-        diffs += 1;
-    }
-    s.replacements = diffs;
+    replace_utf16_bytes::<LE>(s, byte_len);
     s.is_valid
 }
 
-fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return 0;
+/// Write the output for `byte_len` bytes of input, in which an odd byte at the end becomes U+FFFD.
+fn replace_utf16_bytes<const LE: bool>(s: &mut State, byte_len: usize) {
+    let odd = byte_len & 1 != 0;
+    // SAFETY: `s.input` has `>= ceil(byte_len / 2)` `u16`s, so `byte_len` bytes are valid.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(s.input.as_ptr().cast::<u8>(), byte_len & !1) };
+    s.output.extend_from_slice(bytes);
+    let replaced = if LE {
+        utf16::to_well_formed_le_bytes_in_place(&mut s.output)
+    } else {
+        utf16::to_well_formed_be_bytes_in_place(&mut s.output)
+    };
+    if replaced {
+        let units = bytes.as_chunks::<2>().0.iter().zip(s.output.as_chunks::<2>().0);
+        s.replacements = units.filter(|(a, b)| a != b).count() as u32;
     }
-    let mut count = 0;
-    let mut i = 0;
-    while i + needle.len() <= haystack.len() {
-        if &haystack[i..i + needle.len()] == needle {
-            count += 1;
-            i += needle.len();
-        } else {
-            i += 1;
-        }
+    if odd {
+        let unit = 0xFFFD_u16;
+        s.output.extend(if LE { unit.to_le_bytes() } else { unit.to_be_bytes() });
+        s.replacements += 1;
     }
-    count
+    s.was_borrowed = u32::from(!odd && !replaced);
 }
 
 #[unsafe(no_mangle)]
