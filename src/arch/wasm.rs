@@ -301,12 +301,22 @@ impl Utf16Mask for M16x16 {
     unsafe fn bitmask4(m: [Self; 4]) -> Option<u64> {
         Some(bitmask64(m[0].0, m[1].0, m[2].0, m[3].0))
     }
+    #[inline(always)]
+    fn take_lane(bitmask: &mut u64) -> usize {
+        // The highest bit, because V8 calls a C function to count zeros from the other end on
+        // AArch64, and that makes it slow to do anything else in the same loop, too.
+        let zeros = bitmask.leading_zeros();
+        *bitmask &= u64::MAX >> 1 >> zeros;
+        63 - zeros as usize
+    }
 }
 
 impl<const LE: bool> Utf16Vector<LE> for U16x16 {
     type Mask = M16x16;
     type Probe = v128;
     const LANES: usize = 16;
+    const ONE_LOOP: bool = true;
+    const PATIENCE: usize = 8;
 
     #[inline(always)]
     unsafe fn load(ptr: *const u16) -> Self {
