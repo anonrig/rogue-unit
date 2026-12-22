@@ -148,9 +148,8 @@ short-ASCII path.
 
 ### UTF-8 lossy decoding: `utf8::to_well_formed`, like `TextDecoder` (64 KiB `mixed`)
 
-Valid input is returned without copying. Invalid input is decoded in a single streaming
-SIMD pass (`to_well_formed_streaming`), adapting between 4-block sparse stepping and
-single-vector dense stepping with inline short-span copies.
+Valid input is returned without copying. For invalid input, the time includes allocating
+the output.
 
 | input | **rogue-unit** | encoding_rs | std |
 |---|---:|---:|---:|
@@ -274,111 +273,101 @@ API. To run them: `cargo +nightly bench -p rogue-unit-bench --features portable-
 
 ## How it works
 
-### UTF-8: adaptive 5-tier validation and fused streaming lossy decoding
+### UTF-8: the cheapest check that the text allows
 
-Validation dispatches adaptively across five specialized SIMD tiers based on the maximum
-byte value in each 4-vector block (`src/utf8/simd.rs`):
+Whether a byte is valid depends on that byte and the one to three bytes before it. Those
+earlier bytes are read with overlapping unaligned loads, not shuffled out of registers: a
+shuffle competes with the checks for the vector ALUs (on most Intel cores, for a single
+port), while load ports would otherwise sit idle. It also means that no block needs anything
+from the one before it, so every block can get a different check. The largest byte in a block
+of 4 vectors picks one of four (`src/utf8/simd.rs`):
 
-1. **ASCII (`max < 0x80`):** a 16-vector unrolled OR-reduction fast entry (256 B on
-   NEON/SSE4.1/Wasm, 512 B on AVX2, 1,024 B on AVX-512) with zero stack frame or
-   callee-saved SIMD spills, plus a pure-ASCII tail shortcut before loading any lookup
-   tables.
-2. **1+2-byte UTF-8 (`max < 0xE0`, Latin / Cyrillic / Greek / Arabic / Hebrew):** 8 ALU
-   instructions per vector (`prev_lead == is_cont`, `max < 0xE0`, and `min(v + 0x40) >= 2`
-   to reject overlong `0xC0`/`0xC1`). On AVX-512 this runs directly on 64-bit opmasks
-   (`__mmask64`) with scalar `shld` shifts.
-3. **1+3-byte UTF-8 (`max < 0xF0`, CJK):** 11 instructions per vector using a single table
-   lookup (`CJK_LEAD_TABLE`) to isolate unrestricted 3-byte leads (`0xE1..=0xEC`,
-   `0xEE..=0xEF`) and verify `is_cont == (prev1_is_3 | prev2_is_3)`, or pure opmask
-   comparisons with zero table lookups on AVX-512.
-4. **1+4-byte UTF-8 (`U+10000..=U+3FFFF`, emoji / Planes 1–3):** 11 instructions per
-   vector with zero table lookups (`lead == 0xF0`, `is_cont == prev1 | prev2 | prev3`, and
-   `prev1(lead) => v >= 0x90`), or pure opmask arithmetic on AVX-512.
-5. **General UTF-8 (Keiser–Lemire lookup):** handles every 1- to 4-byte sequence with
-   precomputed `b1 = BYTE_1_HIGH[hi] & BYTE_1_LOW[lo]` (computing `shr4` once per vector
-   instead of twice). On x86-64 CPUs with AVX-512 VBMI (Intel Ice Lake / Sapphire Rapids /
-   Granite Rapids, AMD EPYC Zen 4 / Zen 5), `avx512_run_general_vbmi` computes `b1` and
-   `b2` via 64-entry `vpermb` tables with zero nibble shifts or masks.
+1. **ASCII** (`< 0x80`): skipped 16 vectors at a time.
+2. **1- and 2-byte** (`< 0xE0`: Latin, Cyrillic, Greek, Arabic, Hebrew): 6 instructions per
+   vector.
+3. **1- and 3-byte** (`< 0xF0`, e.g. Chinese and Japanese): 9 instructions per vector. The
+   leads `0xE0` and `0xED`, whose second byte is restricted, are left to the general check.
+4. **General**: the Keiser–Lemire lookup algorithm, or the same rules without lookups on SSE2
+   and `core::simd`. 13 to 16 instructions per vector with lookups.
 
-- **Exact errors at no cost to the fast path.** On error, `locate_error_simd` pinpoints
-  the exact failing byte with SIMD (`first_nonzero`) so the scalar decoder inspects only
-  the single failing sequence (`core::str` / WHATWG maximal subpart semantics).
-- **Zero-`_memcpy` short strings and tails.** Pure-ASCII inputs under 64 bytes use
-  branchless overlapping `u64`/`u32` loads. Non-ASCII tails use an overlapping zero-padded
-  shuffle (`vqtbl1q_u8` on NEON, `pshufb` on SSE4.1/AVX2, `i8x16.swizzle` on Wasm), a
-  single page-fault-safe masked load (`vmovdqu8 zmm{k}{z}`) on AVX-512, or branchless
-  stack padding.
-- **Fused single-read streaming lossy decoding (`utf8::to_well_formed`).** Valid input is
-  borrowed without copying; invalid input is speculatively copied to the output buffer as
-  each block or vector is validated (`to_well_formed_streaming`), reading every valid byte
-  once and rewinding only on the failing block (with a fast path for single-byte errors on
-  ASCII boundaries).
+The second and the third check only ever reject too much: the general one has the last word.
+Checks run over more and more blocks (up to 16) before they look for errors, but start again
+with a single block after a stretch of ASCII, because one emoji in English text needs no more.
 
-### UTF-16: single-load carried-high-surrogate validation and hybrid patching
+- **Exact errors at no cost to the fast path.** On error, the general check is done again, one
+  vector at a time, to find the byte. Scalar code only decodes the sequence that it is in.
+- **Short strings.** ASCII under 64 bytes takes a few overlapping integer loads, which are all
+  that is inlined into callers. The tail of other inputs is loaded without reading past its end
+  and without a call to `memcpy`.
+- **Lossy decoding (`utf8::to_well_formed`).** Valid input is borrowed. Otherwise, valid
+  stretches are validated and copied in one pass. Around errors, input is decoded 64 bytes at
+  a time with bit masks, which finds all errors in those bytes at once, so it hardly matters
+  how many there are.
+
+### UTF-16: pairs that match
 
 A code unit is a lone surrogate iff it is a high surrogate (`0xD800..=0xDBFF`) not
 followed by a low surrogate (`0xDC00..=0xDFFF`), or a low surrogate not preceded by a
-high one. Instead of issuing overlapping unaligned loads, both `find_lone` and `fix` start
-at index `0` and carry each vector's `is_high` mask across vector boundaries (`prev1` /
-`next1`), loading every code unit from memory **once**:
+high one. So text is well-formed iff every two neighbours match: `is_high(s[j - 1]) ==
+is_low(s[j])`. Like in UTF-8, what the text is like picks the check (`src/utf16/simd.rs`):
 
-```text
-mismatch = prev_high ^ is_low
-lone     = (is_low & !prev_high) | next1(prev_high & !is_low)
-```
-
-Short strings (`LANES <= len < 4 * LANES`) take a 1-/2-vector `any_surrogate` fast exit;
-longer inputs escalate adaptively through three levels:
-
-1. **Clean**: 8-vector horizontal minimum (`(x - 0xD800) < 0x0800`; 256 B on NEON/AVX2,
-   512 B on AVX-512). Most text stops here.
-2. **Paired**: `prev_high == is_low`, batched across 8 vectors (2 blocks) per horizontal
-   reduction for up to 32 blocks before re-testing for clean stretches. Emoji-heavy and
+1. **Clean**: are there any surrogates at all? 8 vectors at a time. Most text stops here.
+2. **Paired**: does everything match? 4 to 16 blocks of 4 vectors at a time. Emoji-heavy and
    mixed HTML text stops here.
-3. **Broken**: sparse errors (`<= 8` mismatches per block) are patched via a packed
-   bitmask (`bitmask4`), while dense broken runs escalate to a branchless SIMD replacement
-   loop (using masked `vmovdqu16` stores in place on AVX-512).
+3. **Broken**: blocks are looked at one by one after a lone surrogate. If there are few, they
+   are patched one at a time, with a bit mask. Runs of blocks with many are written without
+   branches.
 
-On NEON, both validation and replacement use plain `ldp` / `stp` (`vld1q_u16` /
-`vst1q_u16`) to load and store 16 code units at a time, extracting all 16 high bytes with
-a single `uzp2.16b` (`uzp1.16b` on big-endian) so every surrogate test runs at 16 code
-units per 16-byte instruction without `vld2`/`vst2` overhead. `to_well_formed` returns
-`Cow::Borrowed` for well-formed input, or `memcpy`s the clean prefix and runs the kernel
-only from the first lone surrogate onward.
+Surrogates can be told by their high bytes. NEON, LSX, LASX, WebAssembly, `core::simd` and
+AVX-512 VBMI pack those of two vectors into one (`uzp2`, `vpermt2b`, ...), so that one
+instruction compares twice as many code units. Inputs shorter than 4 vectors are covered with
+vectors that overlap, and those shorter than 8 code units with integer loads that do.
 
-Raw UTF-16LE and UTF-16BE byte slices (`is_well_formed_{le,be}_bytes`,
-`first_lone_surrogate_{le,be}_bytes`, `to_well_formed_{le,be}_bytes{,_in_place,_into}`)
-delegate straight to the native `&[u16]` kernels when endianness and 2-byte alignment
-match, and otherwise run zero-swap unaligned SIMD kernels on NEON (`vuzp2q_u8`/`vuzp1q_u8`),
-AVX-512, AVX2, SSE2, and WebAssembly SIMD128 (or endian-parametric zero-swap `u64` SWAR on
-other targets), testing `(lane & 0x00F8) == 0x00D8` directly on non-native byte order.
+The kernels are generic over the byte order of the code units in memory, and need no alignment.
+So UTF-16LE and UTF-16BE byte slices (`is_well_formed_{le,be}_bytes`,
+`first_lone_surrogate_{le,be}_bytes`, `to_well_formed_{le,be}_bytes{,_in_place,_into}`) take as
+long as a `&[u16]`, without swapping anything.
+
+### Allocations
+
+Validation, in-place and into-a-buffer functions never allocate, and neither does anything else
+if the input is valid. For invalid input:
+
+- `utf16::to_well_formed` and its variants for bytes make one allocation of exactly the right
+  size.
+- `utf8::to_well_formed` makes one allocation. It decodes the first 256 bytes after the first
+  error on the stack before that. If that is all of the input, the size is exact; if not, how
+  much those bytes grew tells how much room the rest needs. If that turns out to be too little,
+  the rest is counted, and the buffer grows once, to the exact size.
+- `utf8::to_well_formed_into` only grows the `String` if the output does not fit.
 
 ### Dispatch and backends
 
 | Backend | Target | Selected |
 |---|---|---|
-| NEON | AArch64, little- and big-endian (AWS Graviton, Ampere, Nvidia Grace, Apple Silicon, Linux/Windows on ARM) | at compile time (NEON is baseline) |
+| NEON | AArch64, little-endian (AWS Graviton, Ampere, Nvidia Grace, Apple Silicon, Linux/Windows on ARM) | at compile time (NEON is baseline) |
 | AVX-512 | x86-64 with AVX-512F + AVX-512BW (plus automatic AVX-512 VBMI `vpermb` UTF-8 and 64-lane `vpermt2b` UTF-16 on Ice Lake / Sapphire Rapids / Granite Rapids and AMD EPYC Zen 4 / Zen 5) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | AVX2 | x86 / x86-64 (`x86-64-v3`: Intel Haswell+, AMD EPYC Zen 1–3) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
 | SSE4.1 | x86 / x86-64 (`x86-64-v2`: older Xeons, Intel Atoms, AVX-masked VMs) | at compile time with `-C target-cpu=…`, else at run time (`std` feature) |
-| SSSE3 | x86 / x86-64 (post-2006 CPUs with `pshufb`/`palignr` lacking SSE4.1) | at compile time with `-C target-feature=+ssse3`, else at run time (`std` feature); full 5-tier UTF-8 + 128-bit UTF-16 |
-| SSE2 | x86 / x86-64 baseline (every x86-64 CPU, even in `no_std` without `-C target-cpu=…`) | fallback when AVX-512/AVX2/SSE4.1/SSSE3 aren't available; full SIMD UTF-16 + ASCII-accelerated UTF-8 |
+| SSSE3 | x86 / x86-64 (post-2006 CPUs with `pshufb`/`palignr` lacking SSE4.1) | at compile time with `-C target-feature=+ssse3`, else at run time (`std` feature) |
+| SSE2 | x86 / x86-64 baseline (every x86-64 CPU, even in `no_std` without `-C target-cpu=…`) | fallback when AVX-512/AVX2/SSE4.1/SSSE3 aren't available; the general UTF-8 check uses comparisons instead of lookups |
 | RVV 1.0 | RISC-V 64-bit (`riscv64`: SiFive, SpacemiT K1, T-Head C910/C920, RVA23) | vector-length-agnostic (128/256/512-bit) via stable inline `asm!`; compile-time `+v` or Linux `AT_HWCAP` run-time detection |
 | LASX / LSX | LoongArch64 (`loongarch64`: Loongson 3A5000/3A6000/3C5000) | opt-in `loongarch-simd` feature (Rust 1.101+); 256-bit LASX (`xvpickod.b`, 32-lane UTF-16) and 128-bit LSX (`vpickod.b`, 16-lane UTF-16 + zero-swap UTF-16LE/BE bytes), compile-time or Linux `AT_HWCAP` |
 | SIMD128 | WebAssembly (`wasm32`, plus nightly `wasm64` via `wasm64-simd`: Wasmtime/WASI, Cloudflare Workers, Fastly Compute, Deno, Node.js, browsers) | at compile time with `-C target-feature=+simd128` (16-lane high-byte UTF-16 packing via `i8x16.shuffle`, plus optional `+relaxed-simd` for `i8x16_relaxed_swizzle` / `i16x8_relaxed_laneselect`) |
 | `core::simd` | any target (`powerpc64`/`powerpc64le`, `s390x`, etc.), nightly only | `portable-simd` feature, on targets without the above |
-| scalar | everything else | fallback; UTF-16 uses endian-independent SWAR (4 units per `u64`) |
+| scalar | everything else | fallback; UTF-8 uses a [shift-based automaton](https://gist.github.com/pervognsen/218ea17743e1442e59bb60d29b1aa725), UTF-16 checks 4 units per `u64` |
 
 The algorithms are written once, generic over small traits (`Utf8Vector`, and
 `Utf16Vector` with its `Utf16Mask`). Each backend implements them with its intrinsics.
-The UTF-16 trait has semantic operations (`any_surrogate4`, `any_surrogate8`, `classify`,
-`replace`) rather than raw arithmetic, which lets NEON (`vuzp2q_u8`) and WebAssembly
-SIMD128 (`i8x16.shuffle`) extract 16 high bytes per vector, AVX-512 operate on native
-32-bit opmasks (`__mmask32`), and SSE4.1 / AVX2 / SSE2 / `core::simd` use 16-bit vector
-lanes. The generic functions are `#[inline(always)]`,
-so they are compiled into each backend's `#[target_feature]` entry point with that
-backend's instructions (the pattern oxc's `oxc_simd` uses). On AArch64 and WebAssembly
-SIMD128 the public functions call SIMD code directly, with no dispatch at all.
+The UTF-16 trait has semantic operations (`any_surrogate`, `classify`, `all_paired`,
+`replace`) rather than raw arithmetic, so that each backend can answer them its own way: with
+packed high bytes, 16-bit lanes, or native opmasks on AVX-512. RVV has no vector types on
+stable Rust, so its loops are written in assembly, with the same structure.
+
+The generic functions are `#[inline(always)]`, so they are compiled into each backend's
+`#[target_feature]` entry point with that backend's instructions (the pattern oxc's `oxc_simd`
+uses). On AArch64 and WebAssembly SIMD128 the public functions call SIMD code directly, with
+no dispatch at all.
 
 **Why Rust intrinsics and not C++?** SIMD kernels are often written in C++ and called
 through FFI, but that is unnecessary here: `core::arch` exposes the
@@ -400,10 +389,12 @@ cannot be inlined.
   input); every 4-byte combination of the 25 bytes where UTF-8's rules change, at 14
   offsets; every UTF-16 sequence of up to 3 interesting code units at 21 offsets in two
   kinds of text.
-- **Differential**: 40,000 random inputs checked against `core::str::from_utf8` (exact
+- **Differential**: 52,000 random inputs checked against `core::str::from_utf8` (exact
   error position), `String::from_utf8_lossy`, and a line-by-line transcription of the
   ECMA-262 `toWellFormed` algorithm; on every backend, through all three output modes
   (`Cow`, into a buffer, in place).
+- **Allocations** (`tests/allocations.rs`): a counting allocator checks that lossy decoding makes
+  as few allocations as [described above](#allocations), on every backend.
 - **Fuzzing** (`fuzz/`, cargo-fuzz + libFuzzer + AddressSanitizer): differential targets
   for UTF-8 (vs. std) and UTF-16 (vs. `char::decode_utf16`) over every backend. CI fuzzes
   each for 2 minutes per run.
@@ -418,19 +409,19 @@ cannot be inlined.
 
 ## Limitations
 
-- **SIMD backends:** NEON on AArch64 (little- and big-endian), AVX-512 (`avx512f` +
+- **SIMD backends:** NEON on little-endian AArch64, AVX-512 (`avx512f` +
   `avx512bw`, plus VBMI), AVX2, SSE4.1, SSSE3 and baseline SSE2 on x86/x86-64, RVV 1.0 on
   `riscv64` (stable MSRV 1.89+), LSX on `loongarch64` (`loongarch-simd`, Rust 1.101+), and
   SIMD128 (with optional `relaxed-simd`) on `wasm32` (and nightly `wasm64`).
   - **x86-64 baseline SSE2** (pre-2006 CPUs without SSSE3, or `no_std` builds without
-    `-C target-cpu=…` / `-C target-feature=+ssse3`) runs full 128-bit SIMD for UTF-16 and
-    ASCII-skipping SIMD for UTF-8, delegating non-ASCII UTF-8 tails to
-    `core::str::from_utf8`. Only pre-SSE2 32-bit x86 falls back to scalar.
+    `-C target-cpu=…` / `-C target-feature=+ssse3`) has no byte lookups, so that the general
+    UTF-8 check takes about 1.5 times as many instructions as with SSSE3. Only pre-SSE2 32-bit
+    x86 falls back to scalar.
   - **AArch64:** SVE/SVE2 isn't used (Rust `core::arch` SVE intrinsics are still unstable).
   - **PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), and 32-bit ARM (`armv7`):**
     their `core::arch` SIMD intrinsics are still unstable in Rust. On stable they use the
-    endian-independent scalar/SWAR fallback; on nightly, enabling `--features portable-simd`
-    vectorizes them through LLVM (`core::simd`).
+    scalar fallback; on nightly, enabling `--features portable-simd` vectorizes them through
+    LLVM (`core::simd`).
 - **Performance is tuned and measured on Apple Silicon only.** Every number in this README
   is from an Apple M5 Max.
   - The x86-64 (AVX-512, AVX2, SSE4.1, SSE2) and WebAssembly SIMD128 / `relaxed-simd`
@@ -444,20 +435,18 @@ cannot be inlined.
   has changed between nightlies.
   - The dispatcher uses it only on targets without a hand-written backend (e.g.
     PowerPC AltiVec/VSX, IBM Z z/Vector, LoongArch LSX, RISC-V RVV via LLVM).
-  - It uses 16-bit lanes rather than NEON's high-byte `uzp2` packing.
-    See [the backend comparison](#backends-compared) for what that costs.
-- **Non-AArch64 big-endian targets use the scalar/SWAR code on stable** (or `portable-simd`
-  on nightly). Big-endian AArch64 (`aarch64_be`) uses NEON. CI runs the full test suite on
-  big-endian PowerPC under QEMU (plus Miri Tree Borrows).
+  - See [the backend comparison](#backends-compared) for how it compares to NEON.
+- **Big-endian targets use the scalar code on stable** (or `portable-simd` on nightly). That
+  includes big-endian AArch64 (`aarch64_be`), where the NEON intrinsics of `core::arch` do not
+  agree with each other on the order of lanes. CI runs the full test suite on big-endian PowerPC
+  under QEMU (plus Miri Tree Borrows).
 - **No transcoding.** UTF-8 ↔ UTF-16 conversion is out of scope. Allocating APIs
   (`utf8::to_well_formed`, `utf8::to_well_formed_into`, `utf8::validate_owned`,
   `utf16::to_well_formed{,_le_bytes,_be_bytes}`) are gated behind the `alloc` feature and
   only allocate for invalid input (or append directly into a reused buffer). Streaming
   validators (`utf8::StreamValidator`, `utf16::StreamValidator`,
   `utf16::BytesStreamValidator`) and `utf8::chunks` work with zero allocation in `no_std`.
-- **Very short inputs:** UTF-16 strings shorter than 8 code units use the scalar SWAR code.
-  Short non-ASCII UTF-8 (under one SIMD vector) uses branchless stack padding (or a single
-  masked load on AVX-512) rather than a heap or `memcpy` call.
+- **Very short inputs:** UTF-16 strings shorter than 8 code units use scalar code.
 - **No C++ in the library.** C++ kernels behind FFI turned out to be unnecessary (see
   "Why Rust intrinsics and not C++?"), so the library is pure Rust. The only C++ is the
   simdutf competitor in `bench/`, which builds with Clang or GCC on macOS and Linux.
@@ -491,18 +480,18 @@ ready for Wasmtime, Spin, `jco`, Go, Python, or Rust hosts.
 | platform | backend | tested in CI |
 |---|---|---|
 | macOS on Apple Silicon | NEON | tests (`std`, zero-alloc, `alloc`), clippy, nightly, benchmark build |
-| Linux on AArch64 (AWS Graviton, Ampere, Nvidia Grace, `aarch64_be`, etc.) | NEON | tests, clippy, benchmark build |
+| Linux on AArch64 (AWS Graviton, Ampere, Nvidia Grace, etc.) | NEON | tests, clippy, benchmark build |
 | Linux on x86-64 with AVX-512 (`x86-64-v4` + VBMI: Xeon Skylake-X / Ice Lake+, EPYC Zen 4+) | AVX-512F + AVX-512BW (+ VBMI), detected at run time or enabled at compile time | tests (native or Intel SDE `-icx`), clippy |
 | Linux on x86-64 with AVX2 (`x86-64-v3`: Haswell+, Zen 1–3) | AVX2, detected at run time or enabled at compile time | tests, clippy, nightly, benchmark build, fuzzing |
 | Linux on x86-64 with SSE4.1 (`x86-64-v2`) | SSE4.1, detected at run time or enabled at compile time | tests, clippy, fuzzing |
-| Linux on x86-64 with SSSE3 | SSSE3 (`pshufb`/`palignr`, full 5-tier UTF-8 + 128-bit UTF-16) | tests, clippy |
-| Linux on x86-64 baseline / `no_std` (no `-C target-cpu`) | SSE2 (full SIMD UTF-16 + ASCII-accelerated UTF-8) | tests (zero-alloc + `alloc`), clippy |
+| Linux on x86-64 with SSSE3 | SSSE3 | tests, clippy |
+| Linux on x86-64 baseline / `no_std` (no `-C target-cpu`) | SSE2 | tests (zero-alloc + `alloc`), clippy |
 | Windows on x86-64 (MSVC) | AVX-512 / AVX2 / SSE4.1 / SSSE3 / SSE2 | tests (`std`, zero-alloc, `alloc`), clippy |
 | Linux on x86 32-bit (`i686`) | AVX2 / SSE4.1 / SSSE3 / SSE2, detected at run time or enabled at compile time | clippy |
 | Linux on RISC-V 64-bit (`riscv64`) | RVV 1.0 (vector-length agnostic, Linux `AT_HWCAP` or `+v`), or scalar fallback | tests under QEMU (`vlen=128`, `vlen=256`, and `v=false`), clippy |
 | Linux on LoongArch64 (`loongarch64`) | LSX 128-bit (`loongarch-simd`, Rust 1.101+, `AT_HWCAP` or `+lsx`), or scalar | tests under QEMU (nightly), clippy |
 | WebAssembly (`wasm32` / WASI P1 & P2 Component, nightly `wasm64`) | SIMD128 16-lane UTF-16 (`+simd128`, optional `+relaxed-simd`, nightly `wasm64-simd`) or scalar | WASI P1 tests + WASI P2 WIT Component (`wit/world.wit`, zero WASI imports) via `jco` under Node.js, `wasm64` nightly check, clippy |
-| PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), 32-bit ARM (`armv7`) | scalar/SWAR on stable, `core::simd` on nightly (`portable-simd`) | big-endian PowerPC tests under QEMU |
+| PowerPC (`powerpc64`/`powerpc64le`), IBM Z (`s390x`), 32-bit ARM (`armv7`), big-endian AArch64 (`aarch64_be`) | scalar on stable, `core::simd` on nightly (`portable-simd`) | big-endian PowerPC tests under QEMU |
 
 The library has no OS-specific code: disabling default features requires only `core` (no
 allocator needed for validation, in-place, and buffer-target APIs). Enable `alloc` for
