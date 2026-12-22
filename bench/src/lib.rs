@@ -112,6 +112,73 @@ pub mod corpus {
         s
     }
 
+    /// A chat that never ends, for text that a CPU has not seen before: messages of about 120 code
+    /// units in several scripts. A third of them end with some emoji.
+    #[derive(Debug)]
+    pub struct Chat {
+        /// What the messages are parts of.
+        texts: [Vec<u16>; 4],
+        /// The state of the random number generator (xorshift64).
+        random: u64,
+    }
+
+    impl Chat {
+        /// The same seed gives the same chat. It must not be 0.
+        #[must_use]
+        pub fn new(seed: u64) -> Self {
+            assert_ne!(seed, 0);
+            let texts = [ASCII, LATIN, CYRILLIC, CJK].map(|kind| utf16(kind, 4096));
+            Self { texts, random: seed }
+        }
+
+        /// A random number below `n`.
+        fn below(&mut self, n: usize) -> usize {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            (self.random >> 33) as usize % n
+        }
+
+        /// A random distance that is `mean` on average.
+        fn distance(&mut self, mean: usize) -> usize {
+            1 + self.below(2 * mean - 1)
+        }
+
+        /// Fill `out` with the next messages. With `lone`, there are lone surrogates at random
+        /// places, that many code units apart on average.
+        pub fn fill(&mut self, out: &mut [u16], lone: Option<usize>) {
+            let mut message = Vec::new();
+            let mut at = 0;
+            while at < out.len() {
+                let (text, len) = (self.below(self.texts.len()), self.distance(120));
+                let from = self.below(self.texts[text].len() - len);
+                message.clear();
+                message.extend_from_slice(&self.texts[text][from..from + len]);
+                if self.below(3) == 0 {
+                    for _ in 0..=self.below(3) {
+                        message.extend_from_slice(&[0xD83D, 0xDE00]);
+                    }
+                }
+                message.push(0x000A);
+                let len = message.len().min(out.len() - at);
+                out[at..at + len].copy_from_slice(&message[..len]);
+                at += len;
+            }
+            // The last message may have been cut off within a pair.
+            if let Some(last) = out.last_mut().filter(|last| (**last & 0xFC00) == 0xD800) {
+                *last = 0x000A;
+            }
+
+            if let Some(every) = lone {
+                let mut at = self.distance(every) - 1;
+                while at < out.len() {
+                    out[at] = if self.below(2) == 0 { 0xD800 } else { 0xDC00 };
+                    at += self.distance(every);
+                }
+            }
+        }
+    }
+
     /// `bytes` with an invalid byte (`0xFF`) written every `every` bytes.
     #[must_use]
     pub fn with_utf8_errors(mut bytes: Vec<u8>, every: usize) -> Vec<u8> {
@@ -342,6 +409,21 @@ mod tests {
                         assert_eq!(out, reference, "{name} on {}", kind.name);
                     }
                 }
+            }
+        }
+
+        let mut chat = corpus::Chat::new(1);
+        let (mut input, mut reference, mut out) = (vec![0; 4096], vec![0; 4096], vec![0; 4096]);
+        for lone in [None, Some(4096), Some(256), Some(16)].repeat(20) {
+            chat.fill(&mut input, lone);
+            assert!(lone.is_some() || super::utf16::naive(&input));
+            super::to_well_formed::naive(&input, &mut reference);
+            for (name, f) in super::utf16::ALL {
+                assert_eq!(f(&input), input == reference, "{name} on a chat with {lone:?}");
+            }
+            for (name, f) in super::to_well_formed::ALL {
+                f(&input, &mut out);
+                assert_eq!(out, reference, "{name} on a chat with {lone:?}");
             }
         }
     }

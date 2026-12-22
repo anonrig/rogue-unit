@@ -1,8 +1,14 @@
 //! UTF-16 benchmarks: `isWellFormed` and `toWellFormed`, against every competitor.
 
-use std::{hint::black_box, time::Duration};
+use std::{
+    hint::black_box,
+    time::{Duration, Instant},
+};
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use rogue_unit_bench::{corpus, to_well_formed, utf16};
 
 /// Input sizes in code units.
@@ -119,6 +125,62 @@ fn to_well_formed_in_place(c: &mut Criterion) {
     group.finish();
 }
 
+/// `isWellFormed` and `toWellFormed` on text that is different in each iteration.
+///
+/// The inputs of the other benchmarks are so short that a CPU learns by heart which branches they
+/// take. That hides what it costs to predict them wrong.
+fn unseen(c: &mut Criterion) {
+    const LEN: usize = 32 * 1024;
+    const TEXTS: usize = 8;
+
+    fn bench(
+        group: &mut BenchmarkGroup<'_, WallTime>,
+        id: BenchmarkId,
+        lone: Option<usize>,
+        f: impl Fn(&[u16], &mut [u16]),
+    ) {
+        group.bench_function(id, |b| {
+            let mut chat = corpus::Chat::new(1);
+            let mut texts = vec![vec![0; LEN]; TEXTS];
+            let mut out = vec![0; LEN];
+            b.iter_custom(|iterations| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iterations {
+                    for text in &mut texts {
+                        chat.fill(text, lone);
+                    }
+                    let start = Instant::now();
+                    for text in &texts {
+                        f(black_box(text), black_box(&mut out));
+                    }
+                    elapsed += start.elapsed();
+                }
+                elapsed
+            });
+        });
+    }
+
+    let mut group = c.benchmark_group("utf16/unseen");
+    group.throughput(Throughput::Bytes((TEXTS * LEN * 2) as u64));
+    for (name, f) in utf16::ALL {
+        let f = |s: &[u16], _: &mut [u16]| {
+            black_box(f(s));
+        };
+        bench(&mut group, BenchmarkId::new(name, "isWellFormed, chat"), None, f);
+    }
+    for (case, lone) in [
+        ("toWellFormed, chat", None),
+        ("toWellFormed, lone-random-4096", Some(4096)),
+        ("toWellFormed, lone-random-256", Some(256)),
+        ("toWellFormed, lone-random-16", Some(16)),
+    ] {
+        for (name, f) in to_well_formed::ALL {
+            bench(&mut group, BenchmarkId::new(name, case), lone, f);
+        }
+    }
+    group.finish();
+}
+
 fn config() -> Criterion {
     Criterion::default()
         .warm_up_time(Duration::from_millis(300))
@@ -129,6 +191,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = is_well_formed, to_well_formed_into, to_well_formed_cow, to_well_formed_in_place
+    targets = is_well_formed, to_well_formed_into, to_well_formed_cow, to_well_formed_in_place, unseen
 }
 criterion_main!(benches);
