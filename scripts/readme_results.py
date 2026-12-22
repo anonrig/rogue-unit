@@ -143,9 +143,8 @@ def main():
     md += [
         "### UTF-8 lossy decoding: `utf8::to_well_formed`, like `TextDecoder` (64 KiB `mixed`)",
         "",
-        "Valid input is returned without copying. Invalid input is decoded in a single streaming",
-        "SIMD pass (`to_well_formed_streaming`), adapting between 4-block sparse stepping and",
-        "single-vector dense stepping with inline short-span copies.",
+        "Valid input is returned without copying. For invalid input, the time includes allocating",
+        "the output.",
         "",
         t("utf8/to_well_formed"),
         "",
