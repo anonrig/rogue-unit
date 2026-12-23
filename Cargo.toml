@@ -31,7 +31,7 @@ similar_names = "allow"
 
 [package]
 name = "rogue-unit"
-version = "0.2.1"
+version = "0.2.2"
 description = "SIMD UTF-8 / UTF-16 validation and String.prototype.toWellFormed, zero-copy when the input is already well-formed"
 keywords = ["utf8", "utf16", "simd", "unicode", "validation"]
 categories = ["encoding", "text-processing", "no-std"]
