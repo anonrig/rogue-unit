@@ -314,6 +314,11 @@ The second and the third check only ever reject too much: the general one has th
 Checks run over more and more blocks (up to 16) before they look for errors, but start again
 with a single block after a stretch of ASCII, because one emoji in English text needs no more.
 
+- **Long text of one kind, on NEON.** Once the second or third check has held for 15 blocks and at
+  least 2 KiB are left, 16 bytes from each of 8 places in the text are checked at once. The top
+  two bits of those 128 bytes fit in two vectors, so where continuation bytes belong is asked once
+  for all of them. This check, too, only ever rejects too much: it then hands back to the narrow
+  check at a block that is known to be good.
 - **Exact errors at no cost to the fast path.** On error, the general check is done again, one
   vector at a time, to find the byte. Scalar code only decodes the sequence that it is in.
 - **Short strings.** ASCII under 64 bytes takes a few overlapping integer loads, which are all

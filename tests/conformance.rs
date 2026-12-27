@@ -244,6 +244,43 @@ fn utf8_invalid_boundaries() {
     }
 }
 
+/// Errors in long text of only 1- and 2-byte, or only 1- and 3-byte sequences, which NEON checks
+/// in strides: 16 bytes at each of 8 places at once.
+#[test]
+fn utf8_long_strides() {
+    let cases: &[&[u8]] = &[
+        &[0x80],                   // lone continuation
+        &[0xC2],                   // truncated 2-byte
+        &[0xC1, 0xBF],             // overlong 2-byte
+        &[0xE1, 0x80],             // truncated 3-byte
+        &[0xE0, 0x9F, 0xBF],       // overlong 3-byte
+        &[0xED, 0xA0, 0x80],       // U+D800
+        &[0xF4, 0x90, 0x80, 0x80], // U+110000
+        "é".as_bytes(),            // right, but not always of the kind of text around it
+        "\u{800}".as_bytes(),
+        "\u{D7FF}".as_bytes(),
+        "😀".as_bytes(),
+    ];
+    for fill in ["я", "яблоко и груша, ", "中", "中文,字 "] {
+        for len in [4000, 12000] {
+            let text = fill.repeat(len / fill.len());
+            assert!(rogue_unit::utf8::is_valid(text.as_bytes()));
+            for case in cases {
+                // 61 is prime, so this comes to every place in a vector and a block.
+                for at in (0..text.len()).step_by(61).filter(|&at| text.is_char_boundary(at)) {
+                    let (before, behind) = text.as_bytes().split_at(at);
+                    let bytes = [before, case, behind].concat();
+                    assert_eq!(
+                        rogue_unit::utf8::is_valid(&bytes),
+                        std::str::from_utf8(&bytes).is_ok(),
+                        "{case:02X?} at {at} of {len} bytes of {fill:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// test262 `built-ins/String/prototype/toWellFormed/to-well-formed.js` and
 /// `isWellFormed/returns-boolean.js`, plus the cases ECMA-262's `CodePointAt` distinguishes.
 #[test]

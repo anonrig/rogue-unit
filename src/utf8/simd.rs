@@ -104,6 +104,15 @@ pub(crate) trait Utf8Vector: Copy {
     /// it, so one at the very end of the input is not reported: see [`is_cut`].
     unsafe fn check(t: &Self::Tables, v: Self, p1: Self, p2: Self, p3: Self) -> Self;
 
+    /// How far from `off` the text is sure to be right and all of 1- and 2-byte sequences, or
+    /// if `three` of 1- and 3-byte ones. Goes in long strides, and only where many bytes are
+    /// left. May stop at any whole block, for any reason; `off` itself is always a right answer.
+    /// `off` must be at least a block, and [`Narrow::can_start`] there.
+    #[inline(always)]
+    unsafe fn long_run(_ptr: *const u8, _len: usize, off: usize, _three: bool) -> usize {
+        off
+    }
+
     /// [`find_error_from_inline`], compiled out of line with the backend's CPU features, so that
     /// ASCII and short inputs do not pay for its register spills.
     unsafe fn find_error_from(ptr: *const u8, len: usize, start: usize) -> usize;
@@ -404,6 +413,8 @@ pub(crate) trait Sink<V>: Copy {
     /// Longest run of blocks between two looks at the accumulated errors. Long runs are
     /// cheaper, but all of a run is wasted if there is an error in it.
     const MAX_RUN: usize;
+    /// `true` if `block` does nothing, so that blocks need not be given to it.
+    const ONLY_CHECKS: bool = false;
 
     /// `v` is the block `off` bytes from the start of the input.
     ///
@@ -414,6 +425,7 @@ pub(crate) trait Sink<V>: Copy {
 
 impl<V> Sink<V> for () {
     const MAX_RUN: usize = 16;
+    const ONLY_CHECKS: bool = true;
 
     #[inline(always)]
     unsafe fn block(self, _off: usize, _v: &[V; 4]) {}
@@ -646,6 +658,7 @@ impl<V: Utf8Vector, const THREE: bool> Narrow<V, THREE> {
     ) -> (usize, bool) {
         let block = 4 * V::LANES;
         let mut blocks = 1;
+        let mut tried = false;
         // SAFETY: forwarded from the caller; every block is within `len`.
         unsafe {
             loop {
@@ -666,6 +679,11 @@ impl<V: Utf8Vector, const THREE: bool> Narrow<V, THREE> {
                     return (off, true);
                 }
                 blocks = (blocks * 2).min(S::MAX_RUN);
+                // Only once this tier has held for 15 blocks: on mixed text a failed try costs up to 24%.
+                if S::ONLY_CHECKS && !tried && blocks == S::MAX_RUN {
+                    tried = true;
+                    off = V::long_run(ptr, len, off, THREE);
+                }
             }
         }
     }
