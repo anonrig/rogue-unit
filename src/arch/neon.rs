@@ -4,13 +4,13 @@
 
 use core::arch::aarch64::{
     uint8x16_t, uint16x8_t, vabaq_u8, vabdq_u8, vaddq_u8, vandq_u8, vandq_u16, vbicq_u8, vbicq_u16,
-    vbslq_u8, vbslq_u16, vceqq_u8, vceqq_u16, vcgeq_u8, vcltzq_s8, vdupq_n_u8, vdupq_n_u16,
-    veorq_u8, veorq_u16, vextq_u8, vextq_u16, vget_lane_u64, vgetq_lane_u8, vgetq_lane_u16,
-    vgetq_lane_u64, vld1q_u8, vmaxq_u8, vmaxvq_u8, vminq_u8, vminvq_u8, vorrq_u8, vorrq_u16,
-    vpmaxq_u32, vqaddq_s8, vqsubq_u8, vqtbl1q_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8,
-    vreinterpretq_u8_s8, vreinterpretq_u8_u16, vreinterpretq_u16_u8, vreinterpretq_u32_u8,
-    vreinterpretq_u64_u8, vreinterpretq_u64_u32, vshrn_n_u16, vshrq_n_u8, vst1q_u8, vsubq_u8,
-    vtstq_u8, vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
+    vbslq_u8, vbslq_u16, vceqq_u8, vceqq_u16, vcgeq_u8, vcgtq_u8, vcltzq_s8, vdupq_n_u8,
+    vdupq_n_u16, veorq_u8, veorq_u16, vextq_u8, vextq_u16, vget_lane_u64, vgetq_lane_u8,
+    vgetq_lane_u16, vgetq_lane_u64, vld1q_u8, vmaxq_u8, vmaxvq_u8, vminq_u8, vminvq_u8, vorrq_u8,
+    vorrq_u16, vpmaxq_u32, vqaddq_s8, vqsubq_u8, vqtbl1q_u8, vreinterpret_u64_u8,
+    vreinterpretq_s8_u8, vreinterpretq_u8_s8, vreinterpretq_u8_u16, vreinterpretq_u16_u8,
+    vreinterpretq_u32_u8, vreinterpretq_u64_u8, vreinterpretq_u64_u32, vshrn_n_u16, vshrq_n_u8,
+    vsriq_n_u8, vst1q_u8, vsubq_u8, vtstq_u8, vuzp1q_u8, vuzp2q_u8, vzip1q_u8, vzip2q_u8,
 };
 use core::arch::asm;
 
@@ -151,6 +151,17 @@ impl Utf8Vector for uint8x16_t {
             0xF0..=0xFF => BlockKind::General,
         }
     }
+    #[inline(always)]
+    unsafe fn long_run(ptr: *const u8, len: usize, off: usize, three: bool) -> usize {
+        if off < 64 || len - off < LONG_LEAST {
+            return off;
+        }
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            if three { long_run::<true>(ptr, len, off) } else { long_run::<false>(ptr, len, off) }
+        }
+    }
+
     #[inline(always)]
     unsafe fn tables() -> KeiserLemire<Self> {
         // SAFETY: see the top of the file.
@@ -571,3 +582,94 @@ impl<const LE: bool> Utf16Vector<LE> for U16x8 {
 
 utf8_backend!(uint8x16_t, #[inline(always)]);
 utf16_backend!(U16x16 | U16x8, #[inline(always)]);
+
+/// Fewer bytes than this are left to the tiers that go straight on.
+const LONG_LEAST: usize = 2048;
+
+/// The two uppermost bits of 128 bytes, 16 from each of 8 places `stride` apart, in two vectors.
+/// A lane holds what stands at the same distance from each place, so the byte before is in the
+/// lane before.
+#[inline(always)]
+unsafe fn upper_bits(x: &[uint8x16_t; 8]) -> (uint8x16_t, uint8x16_t) {
+    // SAFETY: NEON is there, see the head of this file.
+    unsafe {
+        let a = vsriq_n_u8::<4>(vsriq_n_u8::<2>(x[0], x[1]), vsriq_n_u8::<2>(x[2], x[3]));
+        let b = vsriq_n_u8::<4>(vsriq_n_u8::<2>(x[4], x[5]), vsriq_n_u8::<2>(x[6], x[7]));
+        let odd = vdupq_n_u8(0xAA);
+        (vbslq_u8(odd, a, vshrq_n_u8::<1>(b)), vbslq_u8(odd, vaddq_u8(a, a), b))
+    }
+}
+
+#[inline(always)]
+unsafe fn load8(at: *const u8, stride: usize) -> [uint8x16_t; 8] {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        [
+            vld1q_u8(at),
+            vld1q_u8(at.add(stride)),
+            vld1q_u8(at.add(2 * stride)),
+            vld1q_u8(at.add(3 * stride)),
+            vld1q_u8(at.add(4 * stride)),
+            vld1q_u8(at.add(5 * stride)),
+            vld1q_u8(at.add(6 * stride)),
+            vld1q_u8(at.add(7 * stride)),
+        ]
+    }
+}
+
+#[inline(always)]
+unsafe fn most(x: &[uint8x16_t; 8], c: uint8x16_t) -> uint8x16_t {
+    // SAFETY: NEON is there.
+    unsafe {
+        let m = |a: uint8x16_t, b: uint8x16_t| vmaxq_u8(veorq_u8(a, c), veorq_u8(b, c));
+        vmaxq_u8(vmaxq_u8(m(x[0], x[1]), m(x[2], x[3])), vmaxq_u8(m(x[4], x[5]), m(x[6], x[7])))
+    }
+}
+
+/// See [`Utf8Vector::long_run`].
+#[inline(never)]
+unsafe fn long_run<const THREE: bool>(ptr: *const u8, len: usize, mut off: usize) -> usize {
+    // SAFETY: every load is within `len`, and `off` is at least 16.
+    unsafe {
+        // `x ^ 0x1E` is above 0xDD just for 0xC0, 0xC1 and 0xE0 to 0xFF. `x ^ 0x22` or `x ^ 0x2F`
+        // is above 0xCE just for 0xC0 to 0xE0, 0xED and 0xF0 to 0xFF.
+        let (c1, c2, bound) = if THREE { (0x22, 0x2F, 0xCE) } else { (0x1E, 0x1E, 0xDD) };
+        let (c1, c2) = (vdupq_n_u8(c1), vdupq_n_u8(c2));
+        let mut rows = 4;
+        while len - off >= 128 * rows {
+            let stride = 16 * rows;
+            let start = ptr.add(off);
+            let (b7, b6) = upper_bits(&load8(start.sub(16), stride));
+            let mut lead = vandq_u8(b7, b6);
+            let (mut wrong, mut top, mut any) = (vdupq_n_u8(0), vdupq_n_u8(0), vdupq_n_u8(0));
+            for r in 0..rows {
+                let x = load8(start.add(16 * r), stride);
+                top = vmaxq_u8(top, most(&x, c1));
+                if THREE {
+                    top = vmaxq_u8(top, most(&x, c2));
+                }
+                let (b7, b6) = upper_bits(&x);
+                let now = vandq_u8(b7, b6);
+                let mut asked = vextq_u8::<15>(lead, now);
+                if THREE {
+                    asked = vorrq_u8(asked, vextq_u8::<14>(lead, now));
+                }
+                wrong = vorrq_u8(wrong, veorq_u8(asked, vbicq_u8(b7, b6)));
+                any = vorrq_u8(any, b7);
+                lead = now;
+            }
+            if vmaxvq_u8(vorrq_u8(wrong, vcgtq_u8(top, vdupq_n_u8(bound)))) != 0 {
+                return off;
+            }
+            off += 128 * rows;
+            if vmaxvq_u8(any) == 0 {
+                return off; // all of it ASCII, which has a quicker tier
+            }
+            rows = if len - off >= 256 * rows { (2 * rows).min(32) } else { rows };
+            while rows > 4 && len - off < 128 * rows {
+                rows /= 2;
+            }
+        }
+        off
+    }
+}
